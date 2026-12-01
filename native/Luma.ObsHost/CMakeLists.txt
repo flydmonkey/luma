@@ -45,3 +45,12 @@ target_link_libraries(Luma.ObsHost PRIVATE
 set_target_properties(Luma.ObsHost PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
+
+# Stage the redistributable from the same vcvars64 environment as the host.
+file(TO_CMAKE_PATH "$ENV{VCToolsRedistDir}" vc_redist_dir)
+file(GLOB crt_dirs LIST_DIRECTORIES true "${vc_redist_dir}/x64/Microsoft.VC*.CRT")
+list(LENGTH crt_dirs crt_count)
+if(NOT crt_count EQUAL 1 OR NOT EXISTS "${crt_dirs}/msvcp140.dll")
+  message(FATAL_ERROR "Expected the x64 VC++ CRT in VCToolsRedistDir (${vc_redist_dir}).")
+endif()
+file(WRITE "${CMAKE_BINARY_DIR}/vc-crt-dir.txt" "${crt_dirs}\n")

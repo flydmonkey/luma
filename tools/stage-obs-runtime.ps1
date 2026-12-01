@@ -11,7 +11,8 @@ $obsRoot = Join-Path $root "third_party\obs"
 $obsBin = Join-Path $obsRoot "bin\64bit"
 $hostExe = Get-Item (Join-Path $root "native\Luma.ObsHost\build\bin\Luma.ObsHost.exe") -ErrorAction SilentlyContinue
 
-if (-not $hostExe) {
+$crtManifest = Join-Path $root "native\Luma.ObsHost\build\vc-crt-dir.txt"
+if (-not $hostExe -or -not (Test-Path -LiteralPath $crtManifest)) {
     & (Join-Path $PSScriptRoot "build-obs-host.ps1")
     $hostExe = Get-ChildItem (Join-Path $root "native\Luma.ObsHost\build") -Recurse -Filter "Luma.ObsHost.exe" |
         Select-Object -First 1
@@ -42,6 +43,15 @@ foreach ($exe in @("obs-ffmpeg-mux.exe", "obs-amf-test.exe", "obs-qsv-test.exe",
         Copy-Item $src $Dest -Force
     }
 }
+
+# Both the host and its plugins load the release CRT from the application directory.
+$crtDir = (Get-Content -LiteralPath $crtManifest -Raw).Trim()
+foreach ($name in @("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")) {
+    if (-not (Test-Path -LiteralPath (Join-Path $crtDir $name) -PathType Leaf)) {
+        throw "Missing x64 VC++ redistributable file: $crtDir\$name"
+    }
+}
+Get-ChildItem -LiteralPath $crtDir -File -Filter *.dll | Copy-Item -Destination $Dest -Force
 
 $pluginKeep = @(
     "win-capture.dll", "win-wasapi.dll", "win-dshow.dll",

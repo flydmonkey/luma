@@ -30,7 +30,7 @@ public sealed class RecordingBarWindow : Window
     private readonly ProgressBar _systemMeter;
     private readonly ProgressBar _micMeter;
     private readonly bool _showMeters;
-    private readonly ScreenInkOverlay? _ink;
+    private ScreenInkOverlay? _ink;
     private readonly ToggleButton? _penButton;
     private readonly ToggleButton? _styleButton;
     private readonly Ellipse? _styleDot;
@@ -55,6 +55,9 @@ public sealed class RecordingBarWindow : Window
     [DllImport("user32.dll")]
     private static extern bool ShowWindow(IntPtr hwnd, int nCmdShow);
 
+    [DllImport("user32.dll")]
+    private static extern bool SetWindowPos(nint hwnd, nint insertAfter, int x, int y, int cx, int cy, uint flags);
+
     public RecordingBarWindow(
         Func<TimeSpan> elapsed,
         Func<bool> isPaused,
@@ -64,13 +67,12 @@ public sealed class RecordingBarWindow : Window
         bool micOn,
         Func<(double System, double Mic)> levels,
         bool systemOn,
-        ScreenInkOverlay? ink,
+        Func<ScreenInkOverlay>? enableInk,
         string inkColor,
         int inkWidth,
         Action<string, int>? inkStyleChanged)
     {
         _levels = levels;
-        _ink = ink;
         _inkColor = inkColor;
         _inkWidth = inkWidth;
         _inkStyleChanged = inkStyleChanged;
@@ -127,7 +129,7 @@ public sealed class RecordingBarWindow : Window
         row.Children.Add(_pauseButton);
         row.Children.Add(_stopButton);
         row.Children.Add(_micButton);
-        if (_ink is not null)
+        if (enableInk is not null)
         {
             var penTip = UiCopy.T("bar.ink");
             _penButton = new ToggleButton
@@ -137,14 +139,27 @@ public sealed class RecordingBarWindow : Window
                 Padding = new Thickness(0),
                 Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
                 BorderThickness = new Thickness(0),
-                Content = Symbol("\uE70F")
+                Content = penTip
             };
             ToolTipService.SetToolTip(_penButton, penTip);
             AutomationProperties.SetName(_penButton, penTip);
             _penButton.Click += (_, _) =>
             {
-                _ink.SetDrawing(_penButton.IsChecked == true);
-                ShowInkTools(_ink.IsDrawing);
+                try
+                {
+                    _ink ??= enableInk();
+                    // Keep the bar clickable above a newly created topmost ink surface.
+                    SetWindowPos(WindowNative.GetWindowHandle(this), -1, 0, 0, 0, 0, 0x0013);
+                    _ink.SetDrawing(_penButton.IsChecked == true);
+                    ShowInkTools(_ink.IsDrawing);
+                }
+                catch (Exception ex)
+                {
+                    _penButton.IsChecked = false;
+                    ShowInkTools(false);
+                    var message = new TextBlock { Text = UiCopy.T("bar.ink.failed") + "\n" + ex.Message, TextWrapping = TextWrapping.Wrap, MaxWidth = 300 };
+                    new Flyout { Content = message }.ShowAt(_penButton);
+                }
             };
             var styleTip = UiCopy.T("bar.ink.style");
             _styleDot = new Ellipse { Width = 14, Height = 14, StrokeThickness = 1, Stroke = new SolidColorBrush(Microsoft.UI.Colors.Gray) };
@@ -162,10 +177,11 @@ public sealed class RecordingBarWindow : Window
             _styleButton.Click += (_, _) => ShowStylePanel(_styleButton.IsChecked == true);
             _undoButton = IconButton(Symbol("\uE7A7"), UiCopy.T("bar.ink.undo"));
             AutomationProperties.SetName(_undoButton, UiCopy.T("bar.ink.undo"));
-            _undoButton.Click += (_, _) => _ink.Undo();
+            _undoButton.IsEnabled = false;
+            _undoButton.Click += (_, _) => _ink?.Undo();
             var clearButton = IconButton(Symbol("\uE75C"), UiCopy.T("bar.ink.clear"));
             AutomationProperties.SetName(clearButton, UiCopy.T("bar.ink.clear"));
-            clearButton.Click += (_, _) => _ink.Clear();
+            clearButton.Click += (_, _) => _ink?.Clear();
             _inkTools = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Visibility = Visibility.Collapsed };
             _inkTools.Children.Add(_styleButton);
             _inkTools.Children.Add(_undoButton);
@@ -214,13 +230,13 @@ public sealed class RecordingBarWindow : Window
         {
             _elapsedText.Text = _elapsed().ToString(@"hh\:mm\:ss");
             ApplyTransport(_isPaused());
-            if (_penButton is not null && _penButton.IsChecked != _ink!.IsDrawing)
+            if (_ink is not null && _penButton is not null && _penButton.IsChecked != _ink.IsDrawing)
             {
                 _penButton.IsChecked = _ink.IsDrawing;
                 ShowInkTools(_ink.IsDrawing);
             }
 
-            if (_undoButton is not null && _undoButton.IsEnabled != _ink!.CanUndo)
+            if (_ink is not null && _undoButton is not null && _undoButton.IsEnabled != _ink.CanUndo)
             {
                 _undoButton.IsEnabled = _ink.CanUndo;
             }
@@ -258,7 +274,7 @@ public sealed class RecordingBarWindow : Window
         var hwnd = WindowNative.GetWindowHandle(this);
         var scale = GetDpiForWindow(hwnd) / 96.0;
         if (scale <= 0) scale = 1;
-        var inkWidth = _ink is null ? 0 : 46 + (_inkTools?.Visibility == Visibility.Visible ? 138 : 0);
+        var inkWidth = _penButton is null ? 0 : 46 + (_inkTools?.Visibility == Visibility.Visible ? 138 : 0);
         var width = (int)(((_showMeters ? 340 : 280) + inkWidth) * scale);
         var height = 48 + (_stylePanel?.Visibility == Visibility.Visible ? StylePanelHeight : 0);
         AppWindow.Resize(new SizeInt32(width, (int)(height * scale)));
@@ -377,7 +393,7 @@ public sealed class RecordingBarWindow : Window
 
     private void ApplyInkStyle()
     {
-        _ink!.SetPen(_inkColor, _inkWidth);
+        _ink?.SetPen(_inkColor, _inkWidth);
         var fill = new SolidColorBrush(ParseColor(_inkColor));
         _styleDot!.Fill = fill;
         var accent = (Brush)Application.Current.Resources["AccentFillColorDefaultBrush"];

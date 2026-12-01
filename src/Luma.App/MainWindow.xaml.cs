@@ -1178,24 +1178,29 @@ public sealed partial class MainWindow : Window
                 _clicks ??= new ClickHighlighter(DispatcherQueue);
             }
 
-            if (Settings.ScreenAids.Annotation && _ink is null)
-            {
-                var displays = DisplayCatalog.ListDisplays();
-                var display = displays.FirstOrDefault(item => item.Index == Settings.MonitorIndex) ?? displays[0];
-                _ink = new ScreenInkOverlay(
-                    display.X,
-                    display.Y,
-                    display.Width,
-                    display.Height,
-                    ScreenAidSettings.NormalizeInkColor(Settings.ScreenAids.InkColor),
-                    ScreenAidSettings.NormalizeInkWidth(Settings.ScreenAids.InkWidth));
-            }
         }
         catch (Exception)
         {
-            // Highlights and ink are extras; the recording must go on without them.
-            StopScreenAids();
+            // Click highlighting is optional; the pen can still be used.
         }
+
+        if (Settings.ScreenAids.Annotation)
+        {
+            try { GetOrCreateInk(); }
+            catch (Exception) { /* The pen button can retry and report a failure. */ }
+        }
+    }
+
+    private ScreenInkOverlay GetOrCreateInk()
+    {
+        if (_ink is not null) return _ink;
+
+        var displays = DisplayCatalog.ListDisplays();
+        var display = displays.FirstOrDefault(item => item.Index == Settings.MonitorIndex) ?? displays.First();
+        return _ink = new ScreenInkOverlay(
+            display.X, display.Y, display.Width, display.Height,
+            ScreenAidSettings.NormalizeInkColor(Settings.ScreenAids.InkColor),
+            ScreenAidSettings.NormalizeInkWidth(Settings.ScreenAids.InkWidth));
     }
 
     private void StopScreenAids()
@@ -1252,7 +1257,7 @@ public sealed partial class MainWindow : Window
                     return (status.SystemLevel, status.MicrophoneLevel);
                 },
                 Settings.Audio.CaptureSystem,
-                _ink,
+                ScreenAidSettings.AppliesTo(_mode) ? GetOrCreateInk : null,
                 ScreenAidSettings.NormalizeInkColor(Settings.ScreenAids.InkColor),
                 ScreenAidSettings.NormalizeInkWidth(Settings.ScreenAids.InkWidth),
                 (color, width) =>

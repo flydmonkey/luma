@@ -5,6 +5,10 @@
   #define PublishDir "..\publish"
 #endif
 
+#if !FileExists(PublishDir + "\msvcp140.dll") || !FileExists(PublishDir + "\vcruntime140.dll") || !FileExists(PublishDir + "\vcruntime140_1.dll")
+  #error Missing x64 VC++ runtime. Run tools/stage-obs-runtime.ps1 on the publish directory before compiling the installer.
+#endif
+
 #define MyAppName "Luma"
 #define MyAppExeName "Luma.exe"
 
