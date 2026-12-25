@@ -6,5 +6,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Luma.Core\Luma.Core.csproj" />
+    <InternalsVisibleTo Include="Luma.Core.Tests" />
   </ItemGroup>
 </Project>

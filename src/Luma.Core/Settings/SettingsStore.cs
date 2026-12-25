@@ -25,15 +25,37 @@ public sealed class SettingsStore
 
     public string FilePath => _filePath;
 
+    // Preset names stay local and survive both a LAN reset and a desktop settings reset.
+    private string PresetPath => Path.ChangeExtension(_filePath, "presets.json");
+
+    public IReadOnlyList<RecordingPreset> LoadPresets()
+    {
+        lock (_gate)
+        {
+            if (!File.Exists(PresetPath)) return [];
+            var presets = JsonSerializer.Deserialize<RecordingPreset[]>(File.ReadAllText(PresetPath), JsonOptions) ?? [];
+            return presets.Where(p => !string.IsNullOrWhiteSpace(p?.Name) && p.Name.Length <= RecordingPreset.MaxNameLength)
+                .Select(p => p with { Name = p.Name.Trim() })
+                .DistinctBy(p => p.Name, StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+        }
+    }
+
+    public void SavePresets(IReadOnlyList<RecordingPreset> presets)
+    {
+        lock (_gate)
+        {
+            WriteAtomic(PresetPath, JsonSerializer.Serialize(presets, JsonOptions));
+        }
+    }
+
     public AppSettings Load()
     {
         lock (_gate)
         {
             if (!File.Exists(_filePath))
             {
-                var created = new AppSettings();
-                Directory.CreateDirectory(created.SaveFolder);
-                return created;
+                return new AppSettings();
             }
 
             AppSettings loaded;
@@ -63,6 +85,7 @@ public sealed class SettingsStore
             loaded.RecordingFormat = RecordingContainers.Normalize(loaded.RecordingFormat);
             loaded.DisplayCapture = DisplayCaptureMethods.Normalize(loaded.DisplayCapture);
             loaded.Audio ??= new AudioSettings();
+            loaded.ScreenAids ??= new ScreenAidSettings();
             loaded.Overlay ??= new OverlaySettings();
             loaded.Hotkeys ??= new HotkeySettings();
             loaded.Hotkeys.Screenshot = Capture.StillShot.NormalizeHotkey(loaded.Hotkeys.Screenshot);
@@ -111,14 +134,19 @@ public sealed class SettingsStore
 
     private void SaveCore(AppSettings settings)
     {
-        var directory = Path.GetDirectoryName(_filePath) ?? Directory.GetCurrentDirectory();
+        // Saving preferences must still work if the selected recording drive is offline.
+        WriteAtomic(_filePath, JsonSerializer.Serialize(settings, JsonOptions));
+    }
+
+    private static void WriteAtomic(string path, string json)
+    {
+        var directory = Path.GetDirectoryName(Path.GetFullPath(path))!;
         Directory.CreateDirectory(directory);
-        Directory.CreateDirectory(settings.SaveFolder);
-        var temporary = Path.Combine(directory, $".{Path.GetFileName(_filePath)}.{Guid.NewGuid():N}.tmp");
+        var temporary = Path.Combine(directory, $".{Path.GetFileName(path)}.{Guid.NewGuid():N}.tmp");
         try
         {
-            File.WriteAllText(temporary, JsonSerializer.Serialize(settings, JsonOptions));
-            File.Move(temporary, _filePath, overwrite: true);
+            File.WriteAllText(temporary, json);
+            File.Move(temporary, path, overwrite: true);
         }
         finally
         {

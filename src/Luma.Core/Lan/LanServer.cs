@@ -5,16 +5,18 @@ using System.Text;
 using System.Text.Json;
 using Luma.Core.Capture;
 using Luma.Core.Legal;
+using Luma.Core.Library;
 using Luma.Core.Localization;
 using Luma.Core.Settings;
 using Luma.Core.Skill;
 
 namespace Luma.Core.Lan;
 
-public sealed class LanServer : IDisposable
+public sealed partial class LanServer : IDisposable
 {
     private readonly SettingsStore _store;
     private readonly Func<AppSettings> _settings;
+    private readonly SemaphoreSlim _settingsWrites = new(1, 1);
     private HttpListener? _listener;
     private CancellationTokenSource? _cts;
     private Task? _loop;
@@ -26,20 +28,45 @@ public sealed class LanServer : IDisposable
 
     public event Func<JsonElement, Task<JsonElement>>? SessionCommand;
     public event Action? SettingsChanged;
+    public Func<AppSettings, Task>? ApplyDesktopSettings { get; set; }
     public Func<string, object>? ListTargets { get; set; }
     public Func<WebStillPayload>? CaptureWebStill { get; set; }
     public Func<int, WebStillPayload?>? CaptureWindowStill { get; set; }
     public Func<byte[], Task<string?>>? RecognizeWebStill { get; set; }
-    public Func<string, string, string, Task<string>>? RunJob { get; set; }
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _sessions = new(StringComparer.Ordinal);
+    public MediaJobQueue Jobs { get; }
+    public LanActivityLog Activity { get; } = new();
+    private readonly LanStatusFeed _feed = new();
+    private LanAccess Access => LanAccessPolicy.Effective(_settings().Lan.Access);
+    public Func<string, bool>? IsRecordingSource { get; set; }
+    public Func<string, string, string, CancellationToken, IProgress<double>, Task<string>>? RunJob { get; set; }
 
     public LanServer(SettingsStore store, Func<AppSettings> settings)
     {
         _store = store;
         _settings = settings;
+        Jobs = new MediaJobQueue(historyPath: Path.ChangeExtension(store.FilePath, ".jobs.json"));
+        Jobs.Executor = (request, token, progress) =>
+        {
+            var path = request.Sources.Single();
+            if (IsRecordingSource?.Invoke(path) == true) throw new MediaFileBusyException();
+            var execute = RunJob ?? throw new InvalidOperationException("后期任务还不可用。");
+            var body = request.Kind == "trim" ? JsonSerializer.Serialize(new
+            {
+                startSeconds = request.Start?.TotalSeconds,
+                endSeconds = request.End?.TotalSeconds
+            }) : "{}";
+            return execute(request.Kind, path, body, token, progress);
+        };
     }
 
-    public void Start()
+    public void Start() => StartCore(loopbackOnly: false);
+
+    // Exercise the same HTTP routes without LAN discovery or any system configuration.
+    // An optional second loopback prefix lets tests simulate a conflicting address.
+    internal void StartForTests(bool includeSecondLoopback = false) =>
+        StartCore(loopbackOnly: true, includeSecondLoopback);
+
+    private void StartCore(bool loopbackOnly, bool includeSecondLoopback = false)
     {
         var settings = _settings();
         if (!settings.Lan.Enabled)
@@ -56,12 +83,21 @@ public sealed class LanServer : IDisposable
         }
 
         Stop();
-        RunNetsh($"http delete urlacl url=http://+:{settings.Lan.Port}/");
-        var loopback = new[] { $"http://127.0.0.1:{settings.Lan.Port}/", $"http://localhost:{settings.Lan.Port}/" };
-        var remote = RemoteUrls(settings.Lan.Port).ToArray();
-        foreach (var url in loopback.Concat(remote))
+        var loopback = new List<string> { $"http://127.0.0.1:{settings.Lan.Port}/" };
+        string[] remote;
+        if (loopbackOnly)
         {
-            RunNetsh($"http add urlacl url={url} user=Everyone");
+            remote = includeSecondLoopback ? [$"http://127.0.0.2:{settings.Lan.Port}/"] : [];
+        }
+        else
+        {
+            RunNetsh($"http delete urlacl url=http://+:{settings.Lan.Port}/");
+            loopback.Add($"http://localhost:{settings.Lan.Port}/");
+            remote = RemoteUrls(settings.Lan.Port).ToArray();
+            foreach (var url in loopback.Concat(remote))
+            {
+                RunNetsh($"http add urlacl url={url} user=Everyone");
+            }
         }
 
         if (!TryListen(loopback, out var listener) || listener is null)
@@ -87,7 +123,7 @@ public sealed class LanServer : IDisposable
             }
         }
 
-        AllowFirewall(settings.Lan.Port);
+        if (!loopbackOnly) AllowFirewall(settings.Lan.Port);
         _listener = listener;
         BoundPort = settings.Lan.Port;
         BoundUrls = bound.Select(url => url.TrimEnd('/')).ToArray();
@@ -100,6 +136,7 @@ public sealed class LanServer : IDisposable
 
     public void Stop()
     {
+        RevokeSessions();
         _cts?.Cancel();
         try { _listener?.Stop(); } catch { /* ignore */ }
         _listener?.Close();
@@ -206,11 +243,11 @@ public sealed class LanServer : IDisposable
                 break;
             }
 
-            _ = Task.Run(() => HandleAsync(context), token);
+            _ = Task.Run(() => HandleAsync(context, token), token);
         }
     }
 
-    private async Task HandleAsync(HttpListenerContext context)
+    private async Task HandleAsync(HttpListenerContext context, CancellationToken token)
     {
         var path = context.Request.Url?.AbsolutePath.TrimEnd('/').ToLowerInvariant() ?? "/";
         if (path.Length == 0)
@@ -223,7 +260,7 @@ public sealed class LanServer : IDisposable
             return;
         }
 
-        if (!Authorize(context))
+        if (AccessFor(context) is null)
         {
             if (path == "/unlock" && context.Request.HttpMethod == "POST")
             {
@@ -239,10 +276,12 @@ public sealed class LanServer : IDisposable
 
             if (context.Request.HttpMethod == "GET" && path is "/" or "/index.html")
             {
-                await WriteHtml(context.Response, LanWebAssets.UnlockHtml(wrongKey: false, UiLanguages.ResolveEffective(_settings().UiLanguage))).ConfigureAwait(false);
+                context.Response.Headers["Cache-Control"] = "no-store";
+                await WriteHtml(context.Response, PendingPage(context.Request) ?? LanWebAssets.UnlockHtml(wrongKey: false, UiLanguages.ResolveEffective(_settings().UiLanguage))).ConfigureAwait(false);
                 return;
             }
 
+            Activity.Record(context.Request.RemoteEndPoint?.Address, context.Request.HttpMethod, path, 401);
             await WriteAsync(context.Response, 401, LanControlApi.Fail("需要访问密钥。")).ConfigureAwait(false);
             return;
         }
@@ -268,9 +307,9 @@ public sealed class LanServer : IDisposable
                 return;
             }
 
-            if (path.StartsWith("/api/v1", StringComparison.Ordinal))
+            if (path == "/api/v1" || path.StartsWith("/api/v1/", StringComparison.Ordinal))
             {
-                await DispatchApiAsync(context, path).ConfigureAwait(false);
+                await DispatchApiAsync(context, path, token).ConfigureAwait(false);
                 return;
             }
 
@@ -288,17 +327,31 @@ public sealed class LanServer : IDisposable
         }
     }
 
-    private async Task DispatchApiAsync(HttpListenerContext context, string path)
+    private async Task DispatchApiAsync(HttpListenerContext context, string path, CancellationToken token)
+    {
+        var address = context.Request.RemoteEndPoint?.Address;
+        var response = context.Response;
+        var relative = path.Length > "/api/v1".Length ? path["/api/v1".Length..] : "/";
+        var method = context.Request.HttpMethod;
+        try
+        {
+            if (AccessFor(context) is not { } level || !LanAccessPolicy.Allows(level, method, relative))
+            {
+                await WriteAsync(context.Response, 403, LanControlApi.Fail("当前远程权限不允许此操作。")).ConfigureAwait(false);
+                return;
+            }
+            await DispatchAuthorizedAsync(context, path, relative, method, token).ConfigureAwait(false);
+        }
+        finally
+        {
+            Activity.Record(address, method, relative, response.StatusCode);
+        }
+    }
+
+    private async Task DispatchAuthorizedAsync(HttpListenerContext context, string path, string relative, string method, CancellationToken token)
     {
         var settings = _settings();
-        var relative = path.Length > "/api/v1".Length ? path["/api/v1".Length..] : "/";
-        if (relative.Length == 0)
-        {
-            relative = "/";
-        }
-
         var query = context.Request.QueryString;
-        var method = context.Request.HttpMethod;
         var bodyText = "";
         if (method is "POST" or "PUT" or "PATCH")
         {
@@ -308,19 +361,71 @@ public sealed class LanServer : IDisposable
 
         try
         {
-            if (method == "GET" && relative is "/" or "")
+            // A permission or key change while the request body arrived takes effect before dispatch.
+            if (AccessFor(context) is not { } access || !LanAccessPolicy.Allows(access, method, relative))
             {
-                await WriteAsync(context.Response, 200, LanControlApi.Ok(new { name = "luma", control = true })).ConfigureAwait(false);
+                await WriteAsync(context.Response, 403, LanControlApi.Fail("当前远程权限不允许此操作。")).ConfigureAwait(false);
                 return;
             }
 
-            if ((relative.StartsWith("/session", StringComparison.Ordinal) || relative == "/target") && SessionCommand is not null)
+            if (method == "GET" && relative == "/")
+            {
+                await WriteAsync(context.Response, 200, LanControlApi.Ok(new
+                {
+                    name = "luma", control = access != LanAccess.View, access, preview = CanPreview(context), settings.Theme,
+                    resolvedLanguage = UiLanguages.ResolveEffective(settings.UiLanguage)
+                })).ConfigureAwait(false);
+                return;
+            }
+
+            if (method == "GET" && relative == "/events")
+            {
+                var read = SessionCommand;
+                if (read is null)
+                {
+                    await WriteAsync(context.Response, 503, LanControlApi.Fail("当前会话不可用。")).ConfigureAwait(false);
+                    return;
+                }
+                var getSession = JsonSerializer.SerializeToElement(new { path = "/api/v1/session", method = "GET", body = new { } });
+                var preview = CanPreview(context);
+                await _feed.WriteAsync(context.Response, access, () => AccessFor(context) == access && CanPreview(context) == preview,
+                    () => read(getSession), token).ConfigureAwait(false);
+                return;
+            }
+
+            if (method == "GET" && relative == "/activity")
+            {
+                await WriteAsync(context.Response, 200, LanControlApi.Ok(Activity.Recent())).ConfigureAwait(false);
+                return;
+            }
+
+            if (method == "GET" && relative == "/jobs")
+            {
+                // Summary rows identify files by name only. The single-job route keeps its original contract.
+                var jobs = Jobs.Active().Concat(Jobs.Recent()).DistinctBy(job => job.Id).Select(job => new
+                {
+                    job.Id, job.Kind, job.Status, job.FileName, job.Progress, job.RemainingSeconds,
+                    canRetry = CanRetryJob(job, settings.SaveFolder)
+                });
+                await WriteAsync(context.Response, 200, LanControlApi.Ok(jobs)).ConfigureAwait(false);
+                return;
+            }
+
+            if (SessionCommand is not null && (method, relative) is ("GET", "/session") or ("PUT", "/target")
+                or ("POST", "/session/start" or "/session/pause" or "/session/stop"))
             {
                 var json = JsonSerializer.Deserialize<JsonElement>(string.IsNullOrWhiteSpace(bodyText) ? "{}" : bodyText);
                 var payload = JsonSerializer.SerializeToElement(new { path, method, body = json });
                 var result = await SessionCommand(payload).ConfigureAwait(false);
+                if (relative == "/session") result = LanAccessPolicy.SessionForClient(result, AccessFor(context) ?? LanAccess.View);
                 var status = result.TryGetProperty("ok", out var ok) && ok.ValueKind == JsonValueKind.False ? 400 : 200;
                 await WriteAsync(context.Response, status, result.GetRawText()).ConfigureAwait(false);
+                return;
+            }
+
+            if (method == "GET" && relative == "/preview")
+            {
+                await PreviewAsync(context).ConfigureAwait(false);
                 return;
             }
 
@@ -392,30 +497,42 @@ public sealed class LanServer : IDisposable
                 return;
             }
 
-            if (relative == "/settings" && method is "PATCH" or "POST")
+            if ((relative == "/settings" && method is "PATCH" or "POST") || (relative == "/settings/reset" && method == "POST"))
             {
-                var patch = JsonSerializer.Deserialize<JsonElement>(string.IsNullOrWhiteSpace(bodyText) ? "{}" : bodyText);
-                var updated = LanControlApi.ApplySettings(settings, patch);
-                _store.Save(updated);
-                CopySettings(updated, settings);
-                SettingsChanged?.Invoke();
-                await WriteAsync(context.Response, 200, LanControlApi.Ok(LanControlApi.SettingsForClient(settings))).ConfigureAwait(false);
-                return;
-            }
-
-            if (relative == "/settings/reset" && method == "POST")
-            {
-                var reset = LanControlApi.Reset(settings);
-                _store.Save(reset);
-                CopySettings(reset, settings);
-                SettingsChanged?.Invoke();
-                await WriteAsync(context.Response, 200, LanControlApi.Ok(LanControlApi.SettingsForClient(settings))).ConfigureAwait(false);
+                // A second patch must merge into the settings accepted by the first desktop callback.
+                await _settingsWrites.WaitAsync(token).ConfigureAwait(false);
+                string result;
+                try
+                {
+                    if (AccessFor(context) != LanAccess.Manage)
+                    {
+                        await WriteAsync(context.Response, 403, LanControlApi.Fail("当前远程权限不允许此操作。")).ConfigureAwait(false);
+                        return;
+                    }
+                    var current = _settings();
+                    var updated = relative == "/settings/reset"
+                        ? LanControlApi.Reset(current)
+                        : LanControlApi.ApplySettings(current, JsonSerializer.Deserialize<JsonElement>(
+                            string.IsNullOrWhiteSpace(bodyText) ? "{}" : bodyText));
+                    if (ApplyDesktopSettings is { } apply)
+                        await apply(updated).ConfigureAwait(false);
+                    else
+                    {
+                        _store.Save(updated);
+                        CopySettings(updated, current);
+                    }
+                    SettingsChanged?.Invoke();
+                    result = LanControlApi.Ok(LanControlApi.SettingsForClient(_settings()));
+                }
+                finally { _settingsWrites.Release(); }
+                await WriteAsync(context.Response, 200, result).ConfigureAwait(false);
                 return;
             }
 
             if (relative == "/library" && method == "GET")
             {
-                await WriteAsync(context.Response, 200, LanControlApi.Ok(LanControlApi.LibraryList(settings.SaveFolder))).ConfigureAwait(false);
+                var items = LanControlApi.LibraryList(settings.SaveFolder, query, access == LanAccess.Manage ? null : IsRecordingSource);
+                await WriteAsync(context.Response, 200, LanControlApi.Ok(items)).ConfigureAwait(false);
                 return;
             }
 
@@ -425,21 +542,57 @@ public sealed class LanServer : IDisposable
                 return;
             }
 
-            if (method == "GET" && relative.StartsWith("/jobs/", StringComparison.Ordinal))
+            if (method == "POST" && relative.StartsWith("/jobs/", StringComparison.Ordinal)
+                && relative.EndsWith("/retry", StringComparison.Ordinal) && relative.Length > "/jobs//retry".Length)
             {
-                var job = LanControlApi.Job(Uri.UnescapeDataString(relative["/jobs/".Length..]));
+                var id = relative["/jobs/".Length..^"/retry".Length];
+                var previous = Jobs.Find(id);
+                if (previous is null)
+                {
+                    await WriteAsync(context.Response, 404, LanControlApi.Fail("未找到这个作业。")).ConfigureAwait(false);
+                    return;
+                }
+                if (!CanRetryJob(previous, settings.SaveFolder) || !File.Exists(previous.SourcePath))
+                    throw new InvalidOperationException("该任务无法重试。");
+                if (IsRecordingSource?.Invoke(previous.SourcePath!) == true) throw new MediaFileBusyException();
+                var next = Jobs.Retry(id, remoteOnly: true);
+                await WriteAsync(context.Response, 200, LanControlApi.Ok(new { jobId = next.Id })).ConfigureAwait(false);
+                return;
+            }
+
+            if (method is "GET" or "DELETE" && relative.StartsWith("/jobs/", StringComparison.Ordinal))
+            {
+                var id = Uri.UnescapeDataString(relative["/jobs/".Length..]);
+                if (method == "DELETE") Jobs.Cancel(id);
+                var job = Jobs.Find(id);
+                if (job is not null) job = job with { CanRetry = CanRetryJob(job, settings.SaveFolder) };
                 await WriteAsync(context.Response, job is null ? 404 : 200, job is null ? LanControlApi.Fail("未找到这个作业。") : LanControlApi.Ok(job)).ConfigureAwait(false);
                 return;
             }
 
             await WriteAsync(context.Response, 404, LanControlApi.Fail("未找到这个接口。")).ConfigureAwait(false);
         }
+        catch (MediaQueueFullException ex)
+        {
+            await WriteAsync(context.Response, 429, LanControlApi.Fail(ex.Message)).ConfigureAwait(false);
+        }
+        catch (MediaFileBusyException ex)
+        {
+            await WriteAsync(context.Response, 409, LanControlApi.Fail(ex.Message)).ConfigureAwait(false);
+        }
         catch (Exception ex)
         {
-            var status = ex.Message.Contains("confirm", StringComparison.OrdinalIgnoreCase) || ex.Message.Contains("不能", StringComparison.Ordinal) ? 400 : 400;
-            await WriteAsync(context.Response, status, LanControlApi.Fail(ex.Message)).ConfigureAwait(false);
+            await WriteAsync(context.Response, 400, LanControlApi.Fail(ex.Message)).ConfigureAwait(false);
         }
     }
+
+    private bool IsFileBusy(string path) => Jobs.IsBusy(path) || IsRecordingSource?.Invoke(path) == true;
+
+    private static bool CanRetryJob(MediaJobView job, string folder) =>
+        job is { CanRetry: true, Remote: true, ReplacesSource: false, SourcePath: not null }
+        && !string.IsNullOrWhiteSpace(folder)
+        && string.Equals(Path.GetDirectoryName(job.SourcePath), Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder)),
+            StringComparison.OrdinalIgnoreCase);
 
     private async Task DispatchLibraryAsync(HttpListenerContext context, string folder, string rest, string method, string? confirm, string bodyText)
     {
@@ -451,17 +604,27 @@ public sealed class LanServer : IDisposable
         }
 
         var id = Uri.UnescapeDataString(parts[0]);
+        if (parts.Length == 1 && method == "GET")
+        {
+            var item = LanControlApi.Find(folder, id);
+            if (item is null || (AccessFor(context) != LanAccess.Manage && IsRecordingSource?.Invoke(item.Path) == true))
+                await WriteAsync(context.Response, 404, LanControlApi.Fail("未找到这个文件。")).ConfigureAwait(false);
+            else
+                await WriteAsync(context.Response, 200, LanControlApi.Ok(LanControlApi.LibraryDto(item))).ConfigureAwait(false);
+            return;
+        }
+
         if (parts.Length == 1 && method == "PATCH")
         {
             using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(bodyText) ? "{}" : bodyText);
             var name = doc.RootElement.TryGetProperty("name", out var value) ? value.GetString() : null;
-            await WriteAsync(context.Response, 200, LanControlApi.Ok(LanControlApi.Rename(folder, id, name ?? ""))).ConfigureAwait(false);
+            await WriteAsync(context.Response, 200, LanControlApi.Ok(LanControlApi.Rename(folder, id, name ?? "", IsFileBusy))).ConfigureAwait(false);
             return;
         }
 
         if (parts.Length == 1 && method == "DELETE")
         {
-            LanControlApi.Delete(folder, id, string.Equals(confirm, "true", StringComparison.OrdinalIgnoreCase));
+            LanControlApi.Delete(folder, id, string.Equals(confirm, "true", StringComparison.OrdinalIgnoreCase), IsFileBusy);
             await WriteAsync(context.Response, 200, LanControlApi.Ok(new { deleted = id })).ConfigureAwait(false);
             return;
         }
@@ -474,9 +637,23 @@ public sealed class LanServer : IDisposable
                 throw new InvalidOperationException("文件已删除。");
             }
 
-            var jobId = LanControlApi.EnqueueJob(parts[1], item.Path, bodyText, RunJob);
+            if (IsRecordingSource?.Invoke(item.Path) == true) throw new MediaFileBusyException();
+            var kind = parts[1].ToLowerInvariant();
+            var request = new MediaJobRequest(kind, [item.Path], Remote: true);
+            if (kind == "trim")
+            {
+                using var json = JsonDocument.Parse(bodyText);
+                var start = json.RootElement.TryGetProperty("startSeconds", out var s) ? s.GetDouble() : 0;
+                var end = json.RootElement.TryGetProperty("endSeconds", out var e) ? e.GetDouble() : 0;
+                if (start < 0 || end <= start) throw new ArgumentException("剪辑时间范围无效。");
+                request = request with { Start = TimeSpan.FromSeconds(start), End = TimeSpan.FromSeconds(end) };
+            }
+            var jobId = Jobs.Enqueue(request).Id;
             await WriteAsync(context.Response, 200, LanControlApi.Ok(new { jobId })).ConfigureAwait(false);
+            return;
         }
+
+        await WriteAsync(context.Response, 404, LanControlApi.Fail("未找到这个接口。")).ConfigureAwait(false);
     }
 
     private async Task WriteLibraryFileAsync(HttpListenerContext context, string path)
@@ -484,11 +661,9 @@ public sealed class LanServer : IDisposable
         var poster = path.StartsWith("/poster/", StringComparison.Ordinal);
         var id = Uri.UnescapeDataString(path[(poster ? "/poster/" : "/media/").Length..]);
         var item = LanControlApi.FindMedia(_settings().SaveFolder, id);
-        if (poster && item is not null && (string.IsNullOrWhiteSpace(item.PosterPath) || !File.Exists(item.PosterPath)))
-        {
+        if (poster && item is { PosterPath: null } && File.Exists(LibraryPaths.PosterFor(item.Path)))
             item = LanControlApi.Find(_settings().SaveFolder, id);
-        }
-        if (item is null)
+        if (item is null || (AccessFor(context) != LanAccess.Manage && IsRecordingSource?.Invoke(item.Path) == true))
         {
             await WriteAsync(context.Response, 404, LanControlApi.Fail("未找到这个文件。")).ConfigureAwait(false);
             return;
@@ -512,7 +687,7 @@ public sealed class LanServer : IDisposable
         await WriteMediaAsync(context, file, ContentTypeFor(file)).ConfigureAwait(false);
     }
 
-    private static async Task WriteMediaAsync(HttpListenerContext context, string file, string contentType)
+    private async Task WriteMediaAsync(HttpListenerContext context, string file, string contentType)
     {
         var response = context.Response;
         await using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16, useAsync: true);
@@ -555,6 +730,11 @@ public sealed class LanServer : IDisposable
         {
             while (left > 0)
             {
+                if (AccessFor(context) is not { } role || (role != LanAccess.Manage && IsRecordingSource?.Invoke(file) == true))
+                {
+                    response.Abort();
+                    return;
+                }
                 var read = await stream.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, left))).ConfigureAwait(false);
                 if (read == 0)
                 {
@@ -684,6 +864,7 @@ public sealed class LanServer : IDisposable
 
     private async Task UnlockAsync(HttpListenerContext context)
     {
+        var generation = Interlocked.Read(ref _generation);
         using var reader = new StreamReader(context.Request.InputStream, context.Request.ContentEncoding);
         var body = await reader.ReadToEndAsync().ConfigureAwait(false);
         var key = "";
@@ -696,17 +877,23 @@ public sealed class LanServer : IDisposable
             }
         }
 
-        if (!string.Equals(key, _settings().Lan.AccessKey, StringComparison.Ordinal))
+        var token = Login(context.Request, key, generation);
+        if (token is null)
         {
+            Activity.Record(context.Request.RemoteEndPoint?.Address, "POST", "/unlock", 401);
             await WriteHtml(context.Response, LanWebAssets.UnlockHtml(wrongKey: true, UiLanguages.ResolveEffective(_settings().UiLanguage))).ConfigureAwait(false);
             return;
         }
 
-        var token = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(16));
-        _sessions[token] = 1;
+        if (token.Length == 0)
+        {
+            await WriteAsync(context.Response, 429, LanControlApi.Fail("Device limit reached.")).ConfigureAwait(false);
+            return;
+        }
+        Activity.Record(context.Request.RemoteEndPoint?.Address, "POST", "/unlock", 302);
         context.Response.StatusCode = 302;
         context.Response.RedirectLocation = "/";
-        context.Response.Headers["Set-Cookie"] = $"luma_lan={token}; HttpOnly; Path=/; SameSite=Lax";
+        context.Response.Headers["Set-Cookie"] = $"luma_lan={token}; HttpOnly; Path=/; SameSite=Strict";
         context.Response.Close();
     }
 
@@ -720,42 +907,6 @@ public sealed class LanServer : IDisposable
 
         var type = path.EndsWith(".png", StringComparison.Ordinal) ? "image/png" : "image/x-icon";
         return WriteBytesAsync(context.Response, 200, File.ReadAllBytes(file), type);
-    }
-
-    private bool Authorize(HttpListenerContext context)
-    {
-        var accessKey = _settings().Lan.AccessKey;
-        if (string.IsNullOrEmpty(accessKey))
-        {
-            return true;
-        }
-
-        var request = context.Request;
-        var header = request.Headers["X-Record-Key"] ?? request.Headers["Authorization"];
-        if (header is not null)
-        {
-            if (header.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
-            {
-                header = header["Bearer ".Length..];
-            }
-
-            if (string.Equals(header, accessKey, StringComparison.Ordinal))
-            {
-                return true;
-            }
-        }
-
-        var cookie = request.Headers["Cookie"] ?? "";
-        foreach (var part in cookie.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-        {
-            var pair = part.Split('=', 2);
-            if (pair.Length == 2 && pair[0] == "luma_lan" && _sessions.ContainsKey(pair[1]))
-            {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     private static Task WriteHtml(HttpListenerResponse response, string html) =>
@@ -812,5 +963,9 @@ public sealed class LanServer : IDisposable
         response.Close();
     }
 
-    public void Dispose() => Stop();
+    public void Dispose()
+    {
+        Stop();
+        Jobs.Dispose();
+    }
 }

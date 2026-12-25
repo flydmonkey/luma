@@ -17,7 +17,7 @@ public sealed class RecordingBarWindow : Window
 {
     private readonly Func<Task> _pause;
     private readonly Func<Task> _stop;
-    private readonly Action<bool> _mute;
+    private readonly Func<bool, Task<bool>> _mute;
     private readonly DispatcherTimer _timer;
     private readonly Func<TimeSpan> _elapsed;
     private readonly Func<bool> _isPaused;
@@ -60,17 +60,20 @@ public sealed class RecordingBarWindow : Window
 
     public RecordingBarWindow(
         Func<TimeSpan> elapsed,
+        Func<string> statistics,
         Func<bool> isPaused,
         Func<Task> pause,
         Func<Task> stop,
-        Action<bool> mute,
+        Func<bool, Task<bool>> mute,
         bool micOn,
+        bool micMuted,
         Func<(double System, double Mic)> levels,
         bool systemOn,
         Func<ScreenInkOverlay>? enableInk,
         string inkColor,
         int inkWidth,
-        Action<string, int>? inkStyleChanged)
+        Action<string, int>? inkStyleChanged,
+        Func<Task<string>> addBookmark)
     {
         _levels = levels;
         _inkColor = inkColor;
@@ -106,14 +109,20 @@ public sealed class RecordingBarWindow : Window
             Padding = new Thickness(0),
             Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
             BorderThickness = new Thickness(0),
-            IsChecked = micOn
+            IsEnabled = micOn,
+            IsChecked = micOn && !micMuted
         };
-        ApplyMicGlyph(micOn);
-        _micButton.Click += (_, _) =>
+        ApplyMicGlyph(micOn && !micMuted);
+        _micButton.Click += async (_, _) =>
         {
             var on = _micButton.IsChecked == true;
-            ApplyMicGlyph(on);
-            _mute(!on);
+            _micButton.IsEnabled = false;
+            try
+            {
+                if (!await _mute(!on)) _micButton.IsChecked = !on;
+                ApplyMicGlyph(_micButton.IsChecked == true);
+            }
+            finally { _micButton.IsEnabled = micOn; }
         };
 
         _liveDot = new Ellipse
@@ -128,6 +137,10 @@ public sealed class RecordingBarWindow : Window
         row.Children.Add(_elapsedText);
         row.Children.Add(_pauseButton);
         row.Children.Add(_stopButton);
+        var bookmarkTip = UiCopy.T("bookmarks.add");
+        var bookmarkButton = IconButton(new SymbolIcon(Microsoft.UI.Xaml.Controls.Symbol.Bookmarks), bookmarkTip);
+        AutomationProperties.SetName(bookmarkButton, bookmarkTip);
+        row.Children.Add(bookmarkButton);
         row.Children.Add(_micButton);
         if (enableInk is not null)
         {
@@ -207,6 +220,35 @@ public sealed class RecordingBarWindow : Window
 
         var body = new StackPanel { Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
         body.Children.Add(new Grid { Height = 36, Children = { row } });
+        var stats = new TextBlock
+        {
+            FontSize = 12,
+            Opacity = 0.82,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Text = statistics()
+        };
+        // Keep long localized statistics and the remaining time visible on a single line.
+        body.Children.Add(new Viewbox { Height = 18, Stretch = Stretch.Uniform, Child = stats });
+        var feedbackUntil = DateTimeOffset.MinValue;
+        bookmarkButton.Click += async (_, _) =>
+        {
+            bookmarkButton.IsEnabled = false;
+            try
+            {
+                var confirmation = await addBookmark();
+                if (bookmarkButton.XamlRoot is null) return;
+                feedbackUntil = DateTimeOffset.UtcNow.AddSeconds(1.6);
+                stats.Text = confirmation;
+                bookmarkButton.Content = Symbol("\uE73E");
+            }
+            catch (Exception ex)
+            {
+                if (bookmarkButton.XamlRoot is null) return;
+                var message = new TextBlock { Text = ex.Message, TextWrapping = TextWrapping.Wrap, MaxWidth = 300 };
+                new Flyout { Content = message }.ShowAt(bookmarkButton);
+            }
+            finally { bookmarkButton.IsEnabled = true; }
+        };
         if (_stylePanel is not null)
         {
             body.Children.Add(_stylePanel);
@@ -229,6 +271,15 @@ public sealed class RecordingBarWindow : Window
         _timer.Tick += (_, _) =>
         {
             _elapsedText.Text = _elapsed().ToString(@"hh\:mm\:ss");
+            if (DateTimeOffset.UtcNow >= feedbackUntil)
+            {
+                if (feedbackUntil != DateTimeOffset.MinValue)
+                {
+                    feedbackUntil = DateTimeOffset.MinValue;
+                    bookmarkButton.Content = new SymbolIcon(Microsoft.UI.Xaml.Controls.Symbol.Bookmarks);
+                }
+                stats.Text = statistics();
+            }
             ApplyTransport(_isPaused());
             if (_ink is not null && _penButton is not null && _penButton.IsChecked != _ink.IsDrawing)
             {
@@ -275,8 +326,8 @@ public sealed class RecordingBarWindow : Window
         var scale = GetDpiForWindow(hwnd) / 96.0;
         if (scale <= 0) scale = 1;
         var inkWidth = _penButton is null ? 0 : 46 + (_inkTools?.Visibility == Visibility.Visible ? 138 : 0);
-        var width = (int)(((_showMeters ? 340 : 280) + inkWidth) * scale);
-        var height = 48 + (_stylePanel?.Visibility == Visibility.Visible ? StylePanelHeight : 0);
+        var width = (int)(Math.Max(400, (_showMeters ? 386 : 326) + inkWidth) * scale);
+        var height = 72 + (_stylePanel?.Visibility == Visibility.Visible ? StylePanelHeight : 0);
         AppWindow.Resize(new SizeInt32(width, (int)(height * scale)));
         var work = DisplayArea.Primary.WorkArea;
         AppWindow.Move(new PointInt32(work.X + (work.Width - width) / 2, work.Y + 8));
@@ -431,7 +482,7 @@ public sealed class RecordingBarWindow : Window
         FontFamily = (FontFamily)Application.Current.Resources["SymbolThemeFontFamily"]
     };
 
-    private static Button IconButton(FontIcon icon, string tip)
+    private static Button IconButton(IconElement icon, string tip)
     {
         var button = new Button
         {

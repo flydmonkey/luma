@@ -1,16 +1,20 @@
 {
   "info": {
     "title": "Luma · API 文件",
-    "description": "本機控制介面。JSON 為 { ok, data, error }。先選擇目標再開始。不能在這裡修改監聽埠。"
+    "description": "在桌面端統一設定遠端權限。View 可查看錄製狀態和已儲存的影片。Control 也能對桌面選定的目標開始、暫停及停止錄製。Manage 也可選擇目標、截圖、修改設定、管理影片、工作和操作記錄。權限不足時回傳 403。"
   },
   "paths": {
     "/": { "get": { "summary": "區域網路頁面", "description": "遠端面板。已設定存取金鑰時，先顯示解鎖頁。" } },
     "/unlock": { "post": { "summary": "解鎖", "description": "表單欄位 access_key。成功後寫入 luma_lan cookie。" } },
-    "/api/v1": { "get": { "summary": "探測", "description": "data 為 { name: luma, control: true }。" } },
-    "/api/v1/session": { "get": { "summary": "工作階段和目標", "description": "data.session.state 為 idle、recording、paused 或 stopping。" } },
+    "/api/v1": { "get": { "summary": "探測", "description": "回傳 name、access、control、theme 和 resolvedLanguage。View 的 control 為 false。" } },
+    "/api/v1/session": { "get": { "summary": "工作階段和目標", "description": "data.session.state 為 idle、recording、paused 或 stopping。 回傳硬體編碼狀態 usedHardware、實際影格率 effectiveFps、掉幀數 skippedFrames 和目前檔案大小 sizeBytes（位元組）。 健康提示包括黑屏 blackScreen、持續掉幀 sustainedFrameDrops 和無聲 audioSilent。" } },
+    "/api/v1/preview": { "get": { "summary": "主螢幕低幀率預覽" } },
+    "/api/v1/events": { "get": { "summary": "即時狀態", "description": "SSE 的 session 事件包含 GET /session 回應。收到 access 事件後請重新連線。" } },
+    "/api/v1/jobs": { "get": { "summary": "後製工作", "description": "限 Manage。列出進行中的工作及最近 100 筆結果，包含檔名和進度。" } },
+    "/api/v1/activity": { "get": { "summary": "遠端操作記錄", "description": "限 Manage。記憶體中保留最近 100 筆操作，不含金鑰或要求本文。" } },
     "/api/v1/session/start": { "post": { "summary": "開始", "description": "開始 PUT /target 選取的目標。data 是工作階段快照。" } },
     "/api/v1/session/pause": { "post": { "summary": "暫停或繼續", "description": "切換正在進行的錄製。閒置時保持閒置。" } },
-    "/api/v1/session/stop": { "post": { "summary": "停止", "description": "開始儲存並立刻回傳。輪詢 GET /session，直到 idle。" } },
+    "/api/v1/session/stop": { "post": { "summary": "停止", "description": "可傳入 recordingId 防止誤停下一次錄製。透過即時事件或工作階段查詢核對同一 ID 的 saveState。用 lastSaved.id 定位檔案，MOV 匯出失敗時也應檢查 lastSaved.verified。" } },
     "/api/v1/targets": { "get": { "summary": "目標清單", "description": "查詢參數 kind。項目為 { id, title, detail, preview }。不會選取其中一項。" } },
     "/api/v1/targets/{kind}": { "get": { "summary": "依種類列出目標", "description": "displays、windows、games、cameras、microphones 或 mics。games 為空。" } },
     "/api/v1/target": { "put": { "summary": "選擇目標", "description": "fullscreen、region、window 或 audio。開始之前呼叫。" } },
@@ -22,15 +26,20 @@
       "post": { "summary": "更新設定", "description": "與 PATCH 相同。" }
     },
     "/api/v1/settings/reset": { "post": { "summary": "重設設定", "description": "恢復出廠設定，保留 lan 和 saveFolder。" } },
-    "/api/v1/library": { "get": { "summary": "片庫", "description": "欄位為 id、name、length、duration、date、isAudio。" } },
+    "/api/v1/library": { "get": { "summary": "片庫", "description": "傳入 page、pageSize、search、since 或 sort 時，data 為 {items, total, page, pageSize}。不傳這些參數時仍為陣列。" } },
     "/api/v1/library/{id}": {
+      "get": { "summary": "查看單筆錄製", "description": "透過 lastSaved.id 定位實際檔案，不受分頁和篩選影響。" },
       "patch": { "summary": "重新命名", "description": "請求本文 { name }。" },
-      "delete": { "summary": "刪除", "description": "僅當 confirm=true 時刪除一條。" }
+      "delete": { "summary": "刪除", "description": "設定 confirm=true 後將檔案移至 Windows 資源回收筒，檔案遺失時只移除記錄。" }
     },
     "/api/v1/library/{id}/compress": { "post": { "summary": "壓縮", "description": "回傳 { jobId }。" } },
     "/api/v1/library/{id}/trim": { "post": { "summary": "裁剪", "description": "請求本文 startSeconds 和 endSeconds。回傳 { jobId }。" } },
     "/api/v1/library/{id}/repair": { "post": { "summary": "修復", "description": "回傳 { jobId }。" } },
-    "/api/v1/jobs/{jobId}": { "get": { "summary": "作業", "description": "status 為 running、done 或 error。" } },
+    "/api/v1/jobs/{jobId}/retry": { "post": { "summary": "重試遠端工作", "description": "僅 Manage 可重試 canRetry 為 true 的失敗或已取消的區域網路工作。傳回新的 jobId。" } },
+    "/api/v1/jobs/{jobId}": {
+      "get": { "summary": "作業", "description": "狀態為 queued 或 running 時繼續查詢，直到 done、error 或 cancelled。進度 progress 為 0 到 1，預估剩餘秒數為 remainingSeconds，未知時兩者皆可為 null。" },
+      "delete": { "summary": "取消工作", "description": "若狀態仍為 running，繼續透過 GET 查詢。已結束的工作保留原結果。" }
+    },
     "/media/{id}": { "get": { "summary": "媒體檔案", "description": "錄製檔案位元組。支援 HEAD 與單一 Range 請求標頭（回傳 206，超出範圍回傳 416）。" } },
     "/poster/{id}": { "get": { "summary": "海報", "description": "有海報時回傳 JPEG。" } },
     "/openapi.json": { "get": { "summary": "OpenAPI", "description": "本文件。查詢參數 lang 選擇語言。" } },

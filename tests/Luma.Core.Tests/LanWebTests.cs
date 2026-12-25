@@ -25,15 +25,15 @@ public sealed class LanWebTests
     {
         var path = Path.Combine(Path.GetTempPath(), "luma-tests", Guid.NewGuid().ToString("N"), "settings.json");
         var store = new SettingsStore(path);
-        var settings = store.Load();
+        var settings = new AppSettings { SaveFolder = Path.GetDirectoryName(path)! };
         settings.Lan.Enabled = true;
         settings.Lan.Port = FreePort();
         settings.Lan.AccessKey = "";
         settings.UiLanguage = "zh-Hans";
         using var server = new LanServer(store, () => settings);
-        server.Start();
+        server.StartForTests();
         Assert.True(server.IsRunning, server.LastError);
-        using var client = new HttpClient();
+        using var client = new HttpClient(new HttpClientHandler { UseProxy = false });
         var html = await client.GetStringAsync($"http://127.0.0.1:{settings.Lan.Port}/");
         Assert.Contains("id=\"recordPage\"", html);
         Assert.Contains("id=\"libraryPage\"", html);
@@ -58,14 +58,14 @@ public sealed class LanWebTests
     {
         var path = Path.Combine(Path.GetTempPath(), "luma-tests", Guid.NewGuid().ToString("N"), "settings.json");
         var store = new SettingsStore(path);
-        var settings = store.Load();
+        var settings = new AppSettings { SaveFolder = Path.GetDirectoryName(path)! };
         settings.Lan.Enabled = true;
         settings.Lan.Port = FreePort();
         settings.Lan.AccessKey = "";
         using var server = new LanServer(store, () => settings);
-        server.Start();
+        server.StartForTests();
         Assert.True(server.IsRunning, server.LastError);
-        using var client = new HttpClient();
+        using var client = new HttpClient(new HttpClientHandler { UseProxy = false });
         using var patch = new StringContent(
             """{"screenAids":{"showCursor":false,"highlightClicks":true,"annotation":true,"inkColor":"#3B82F6","inkWidth":8},"audio":{"captureSystem":true,"microphoneVolume":150,"noiseSuppression":false}}""",
             System.Text.Encoding.UTF8, "application/json");

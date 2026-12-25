@@ -15,6 +15,11 @@ endif()
 add_executable(Luma.ObsHost
   main.cpp
   obs_session.cpp
+  obs_protocol.cpp
+  obs_encoders.cpp
+  obs_inputs.cpp
+  m4a_output.cpp
+  recording_health.cpp
   gdi_capture.cpp
 )
 
@@ -54,3 +59,13 @@ if(NOT crt_count EQUAL 1 OR NOT EXISTS "${crt_dirs}/msvcp140.dll")
   message(FATAL_ERROR "Expected the x64 VC++ CRT in VCToolsRedistDir (${vc_redist_dir}).")
 endif()
 file(WRITE "${CMAKE_BINARY_DIR}/vc-crt-dir.txt" "${crt_dirs}\n")
+
+option(LUMA_BUILD_TESTS "Build deterministic recording health tests" OFF)
+if(LUMA_BUILD_TESTS)
+  enable_testing()
+  add_executable(Luma.HealthTests tests/health_rules_test.cpp)
+  add_test(NAME RecordingHealth COMMAND Luma.HealthTests)
+  add_executable(Luma.RecordingTests tests/recording_test.cpp obs_protocol.cpp)
+  target_compile_options(Luma.RecordingTests PRIVATE /utf-8)
+  add_test(NAME RecordingProtocol COMMAND Luma.RecordingTests)
+endif()

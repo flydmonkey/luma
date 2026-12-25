@@ -22,6 +22,8 @@ public sealed class AppSettings
     public bool SilentMode { get; set; }
     public AppThemeMode Theme { get; set; } = AppThemeMode.Dark;
     public string UiLanguage { get; set; } = Localization.UiLanguages.System;
+    public bool CheckForUpdates { get; set; }
+    public DateTimeOffset LastUpdateCheck { get; set; }
     public LanSettings Lan { get; set; } = new();
 
     public static string DefaultSaveFolder()
@@ -38,6 +40,51 @@ public sealed class AppSettings
     public static string ResolveSaveFolder(string? folder)
     {
         return string.IsNullOrWhiteSpace(folder) ? DefaultSaveFolder() : folder;
+    }
+}
+
+/// <summary>Only recording preferences that can be changed without selecting devices or a target.</summary>
+public sealed record RecordingPreset
+{
+    public const int MaxNameLength = 40;
+    public string Name { get; init; } = "";
+    public QualityLevel Level { get; init; } = QualityLevel.Hd;
+    public int FrameRate { get; init; } = 30;
+    public bool HardwareEncoding { get; init; } = true;
+    public string RecordingFormat { get; init; } = RecordingContainers.Mp4;
+    public int SystemVolume { get; init; } = 100;
+    public int MicrophoneVolume { get; init; } = 100;
+    public bool NoiseSuppression { get; init; } = true;
+    public bool ShowCursor { get; init; } = true;
+
+    public static RecordingPreset Capture(string name, AppSettings source)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        var trimmed = name.Trim();
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(trimmed.Length, MaxNameLength);
+        return new RecordingPreset
+        {
+            Name = trimmed,
+            Level = source.Quality.Level,
+            FrameRate = source.Quality.FrameRate,
+            HardwareEncoding = source.Quality.HardwareEncoding,
+            RecordingFormat = source.RecordingFormat,
+            SystemVolume = source.Audio.SystemVolume,
+            MicrophoneVolume = source.Audio.MicrophoneVolume,
+            NoiseSuppression = source.Audio.NoiseSuppression,
+            ShowCursor = source.ScreenAids.ShowCursor
+        };
+    }
+
+    public void ApplyTo(AppSettings target)
+    {
+        target.Quality = QualitySettings.FromLevel(Level, FrameRate is 10 or 15 or 30 or 60 ? FrameRate : 30);
+        target.Quality.HardwareEncoding = HardwareEncoding;
+        target.RecordingFormat = RecordingContainers.Normalize(RecordingFormat);
+        target.Audio.SystemVolume = Math.Clamp(SystemVolume, 0, AudioSettings.MaxVolume);
+        target.Audio.MicrophoneVolume = Math.Clamp(MicrophoneVolume, 0, AudioSettings.MaxVolume);
+        target.Audio.NoiseSuppression = NoiseSuppression;
+        target.ScreenAids.ShowCursor = ShowCursor;
     }
 }
 
@@ -119,7 +166,7 @@ public sealed class WatermarkSettings
     public double Opacity { get; set; } = 1.0;
 }
 
-public sealed class HotkeySettings
+public sealed record HotkeySettings
 {
     public bool Enabled { get; set; } = true;
     public string Start { get; set; } = "Ctrl+Alt+R";
@@ -147,6 +194,13 @@ public sealed class ScheduleRule
     public CaptureMode Mode { get; set; } = CaptureMode.Display;
 }
 
+public enum LanAccess
+{
+    View,
+    Control,
+    Manage
+}
+
 public sealed class LanSettings
 {
     public const int DefaultPort = 12345;
@@ -154,4 +208,7 @@ public sealed class LanSettings
     public bool Enabled { get; set; }
     public int Port { get; set; } = DefaultPort;
     public string AccessKey { get; set; } = "";
+    public bool RequireApproval { get; set; }
+    public bool AllowPreview { get; set; }
+    public LanAccess Access { get; set; } = LanAccess.Manage;
 }

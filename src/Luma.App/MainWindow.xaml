@@ -11,6 +11,7 @@
         <Grid.RowDefinitions>
             <RowDefinition Height="48"/>
             <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
         <Grid x:Name="AppTitleBar" Background="Transparent">
@@ -131,15 +132,31 @@
                           SelectionChanged="HomeMonitor_Changed" Visibility="Collapsed"/>
                 <Button x:Name="PickTargetButton" Content="选择区域 / 窗口" Click="PickTarget_Click"
                         HorizontalAlignment="Stretch" Visibility="Collapsed"/>
-                <Button x:Name="StartButton" Content="开始录制" Click="Start_Click" Height="48"
-                        HorizontalAlignment="Stretch" Style="{StaticResource AccentButtonStyle}"/>
+                <Grid x:Name="StartActions" ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <Button x:Name="StartButton" Content="开始录制" Click="Start_Click" Height="48"
+                            HorizontalAlignment="Stretch" Style="{StaticResource AccentButtonStyle}"/>
+                    <Button x:Name="PreflightButton" Grid.Column="1" Content="录制前检查" Height="48"
+                            Click="Preflight_Click"/>
+                    <Button x:Name="TrialButton" Grid.Column="2" Content="试录 5 秒" Height="48" Click="Trial_Click"/>
+                    <Button x:Name="DevicePreviewButton" Grid.Column="3" Height="48" Width="46" Click="DevicePreview_Click">
+                        <FontIcon Glyph="&#xE714;" FontSize="17"/>
+                    </Button>
+                </Grid>
                 <Grid x:Name="RecordingButtons" Visibility="Collapsed">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*"/>
                         <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
                     <Button x:Name="PauseButton" Content="暂停" Click="Pause_Click" Height="48" HorizontalAlignment="Stretch"/>
                     <Button x:Name="StopButton" Grid.Column="1" Content="停止" Click="Stop_Click" Height="48" Margin="8,0,0,0" HorizontalAlignment="Stretch"/>
+                    <Button x:Name="BookmarkButton" Grid.Column="2" Height="48" Margin="8,0,0,0" Click="AddBookmark_Click"/>
                 </Grid>
                 <TextBlock x:Name="MessageText" Visibility="Collapsed"/>
             </StackPanel>
@@ -152,12 +169,18 @@
         </Grid>
 
         <Grid x:Name="LibraryPage" Grid.Row="1" Visibility="Collapsed">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
             <Grid x:Name="LibraryListPane">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
                     <RowDefinition Height="*"/>
                 </Grid.RowDefinitions>
-                <CommandBar DefaultLabelPosition="Right" OverflowButtonVisibility="Collapsed"
+                <CommandBar DefaultLabelPosition="Right"
                             Background="{ThemeResource ControlFillColorTransparentBrush}">
                     <CommandBar.Resources>
                         <StaticResource x:Key="CommandBarBackgroundOpen" ResourceKey="ControlFillColorTransparentBrush"/>
@@ -166,6 +189,19 @@
                         <AppBarButton.Icon>
                             <FontIcon Glyph="&#xE768;"/>
                         </AppBarButton.Icon>
+                    </AppBarButton>
+                    <AppBarButton x:Name="OrganizeBarButton" Icon="Tag" Label="整理" Click="Organize_Click" IsEnabled="False"/>
+                    <AppBarButton x:Name="BatchBarButton" Label="批量操作" IsEnabled="False">
+                        <AppBarButton.Icon>
+                            <FontIcon Glyph="&#xE762;"/>
+                        </AppBarButton.Icon>
+                        <AppBarButton.Flyout>
+                            <MenuFlyout>
+                                <MenuFlyoutItem x:Name="BatchCompressItem" Click="BatchCompress_Click"/>
+                                <MenuFlyoutItem x:Name="BatchExportItem" Click="BatchExport_Click"/>
+                                <MenuFlyoutItem x:Name="BatchRenameItem" Click="BatchRename_Click"/>
+                            </MenuFlyout>
+                        </AppBarButton.Flyout>
                     </AppBarButton>
                     <AppBarButton x:Name="RenameBarButton" Label="重命名" Click="Rename_Click" IsEnabled="False">
                         <AppBarButton.Icon>
@@ -188,7 +224,10 @@
                         </AppBarButton.Icon>
                         <AppBarButton.Flyout>
                             <MenuFlyout>
+                                <MenuFlyoutItem x:Name="FileDetailsItem" Click="MediaDetails_Click" IsEnabled="False"/>
+                                <MenuFlyoutSeparator/>
                                 <MenuFlyoutItem x:Name="RepairBarButton" Text="修复" Click="Repair_Click" IsEnabled="False"/>
+                                <MenuFlyoutItem x:Name="RetryMovItem" Text="重试导出 MOV" Click="RetryMov_Click" Visibility="Collapsed"/>
                                 <MenuFlyoutItem x:Name="MergeMenuItem" Text="合并" Click="Merge_Click" IsEnabled="False"/>
                                 <MenuFlyoutItem x:Name="SubtitleBarButton" Text="字幕" Click="Subtitle_Click" IsEnabled="False"/>
                                 <MenuFlyoutItem x:Name="MusicBarButton" Text="配乐" Click="Music_Click" IsEnabled="False"/>
@@ -198,7 +237,46 @@
                         </AppBarButton.Flyout>
                     </AppBarButton>
                 </CommandBar>
-                <Grid Grid.Row="1">
+                <Grid Grid.Row="1" Margin="20,6,20,10" ColumnSpacing="10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="150"/>
+                        <ColumnDefinition Width="158"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBox x:Name="LibrarySearch" TextChanged="LibrarySearch_Changed"/>
+                    <ComboBox x:Name="LibraryDates" Grid.Column="1" HorizontalAlignment="Stretch"
+                              SelectionChanged="LibraryFilter_Changed"/>
+                    <ComboBox x:Name="LibrarySortBox" Grid.Column="2" HorizontalAlignment="Stretch"
+                              SelectionChanged="LibraryFilter_Changed"/>
+                    <Button Grid.Column="3" x:Name="JobsButton" Click="JobCenter_Click">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <FontIcon Glyph="&#xE9D5;" FontSize="14"/>
+                            <TextBlock x:Name="JobsLabel"/>
+                        </StackPanel>
+                    </Button>
+                </Grid>
+                <Grid Grid.Row="2" Margin="20,0,20,10" ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <Grid x:Name="LibraryOrganizeHost"/>
+                    <ToggleButton x:Name="LibraryDuplicates" Grid.Column="1" Click="DuplicateFilter_Click"/>
+                    <Button x:Name="LibraryStorageButton" Grid.Column="2" Click="LibraryStorage_Click">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <FontIcon Glyph="&#xE977;" FontSize="14"/>
+                            <TextBlock x:Name="LibraryStorageText"/>
+                        </StackPanel>
+                    </Button>
+                </Grid>
+                <Grid Grid.Row="3">
+                    <StackPanel x:Name="NoMatches" VerticalAlignment="Center" HorizontalAlignment="Center"
+                                Visibility="Collapsed" Spacing="12">
+                        <TextBlock x:Name="NoMatchesText" HorizontalAlignment="Center"/>
+                        <Button x:Name="ClearFilters" HorizontalAlignment="Center" Click="ClearFilters_Click"/>
+                    </StackPanel>
                     <StackPanel x:Name="LibraryEmpty" VerticalAlignment="Center" Spacing="12" Visibility="Collapsed">
                         <FontIcon Glyph="&#xE8B7;" FontSize="32" HorizontalAlignment="Center" Opacity="0.55"/>
                         <TextBlock x:Name="LibraryEmptyTitle" Text="还没有成片" HorizontalAlignment="Center"
@@ -213,6 +291,7 @@
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="*"/>
+                            <RowDefinition Height="Auto"/>
                         </Grid.RowDefinitions>
                         <Grid x:Name="LibraryHeader" Margin="56,8,24,4" ColumnSpacing="12">
                             <Grid.ColumnDefinitions>
@@ -235,6 +314,11 @@
                                   DoubleTapped="LibraryList_DoubleTapped" SelectionChanged="LibraryList_SelectionChanged"
                                   ContainerContentChanging="LibraryList_ContainerContentChanging"
                                   KeyDown="LibraryList_KeyDown">
+                            <ListView.ItemsPanel>
+                                <ItemsPanelTemplate>
+                                    <ItemsStackPanel Orientation="Vertical" CacheLength="2"/>
+                                </ItemsPanelTemplate>
+                            </ListView.ItemsPanel>
                             <ListView.Resources>
                                 <SolidColorBrush x:Key="ListViewItemBackgroundSelected"
                                                  Color="{ThemeResource SystemAccentColor}" Opacity="0.22"/>
@@ -261,8 +345,15 @@
                                             </Border>
                                             <Image Stretch="UniformToFill" Source="{x:Bind local:MainWindow.PosterSource(PosterPath), Mode=OneWay}"/>
                                         </Grid>
-                                        <TextBlock Grid.Column="1" Text="{x:Bind Name, Mode=OneWay}" FontWeight="SemiBold"
-                                                   VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+                                            <TextBlock Text="{x:Bind Name, Mode=OneWay}" FontWeight="SemiBold"
+                                                       ToolTipService.ToolTip="{x:Bind Name, Mode=OneWay}" TextTrimming="CharacterEllipsis"/>
+                                            <TextBlock Text="{x:Bind OrganizationText, Mode=OneWay}" FontSize="12"
+                                                       ToolTipService.ToolTip="{x:Bind OrganizationText, Mode=OneWay}"
+                                                       TextTrimming="CharacterEllipsis" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                                            <TextBlock Text="{x:Bind DuplicateText, Mode=OneWay}" FontSize="12"
+                                                       TextTrimming="CharacterEllipsis" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"/>
+                                        </StackPanel>
                                         <TextBlock Grid.Column="2" Text="{x:Bind SizeText, Mode=OneWay}" FontSize="12"
                                                    VerticalAlignment="Center"
                                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
@@ -276,6 +367,18 @@
                                 </DataTemplate>
                             </ListView.ItemTemplate>
                         </ListView>
+                        <Grid x:Name="LibraryPager" Grid.Row="2" Visibility="Collapsed" Margin="20,6,20,10" ColumnSpacing="10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <Button x:Name="LibraryClearSelection" Click="ClearLibrarySelection_Click" Visibility="Collapsed"/>
+                            <Button x:Name="LibraryPrevious" Grid.Column="1" Click="LibraryPage_Click" Tag="-1"/>
+                            <TextBlock x:Name="LibraryPageText" Grid.Column="2" VerticalAlignment="Center"/>
+                            <Button x:Name="LibraryNext" Grid.Column="3" Click="LibraryPage_Click" Tag="1"/>
+                        </Grid>
                     </Grid>
                 </Grid>
             </Grid>
@@ -295,11 +398,28 @@
                     </MediaPlayerElement.KeyboardAccelerators>
                 </MediaPlayerElement>
                 <CommandBar Grid.Row="2" DefaultLabelPosition="Right">
-                    <AppBarButton x:Name="PreviewFullScreenButton" Label="全屏" Click="PreviewFullScreen_Click"
-                                  ToolTipService.ToolTip="全屏预览"/>
+                    <AppBarButton x:Name="PreviewBookmarksButton" Click="PreviewBookmarks_Click" Icon="Bookmarks"/>
                     <AppBarButton x:Name="TrimBarButton" Label="剪切" Click="Trim_Click"/>
                     <AppBarButton x:Name="CompressBarButton" Label="压缩" Click="Compress_Click"/>
+                    <AppBarButton x:Name="CopyPathButton" Click="CopyPath_Click" Icon="Copy"/>
+                    <AppBarButton x:Name="PreviewDetailsButton" Click="MediaDetails_Click"/>
+                    <AppBarButton x:Name="PreviewFolderButton" Click="OpenFolder_Click" Icon="Folder"/>
+                    <AppBarButton x:Name="PreviewFullScreenButton" Label="全屏" Click="PreviewFullScreen_Click"
+                                  ToolTipService.ToolTip="全屏预览"/>
                 </CommandBar>
+            </Grid>
+            <Grid x:Name="JobPanel" Grid.Row="1" Visibility="Collapsed" Margin="20,8,20,14" ColumnSpacing="12">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Spacing="6" VerticalAlignment="Center">
+                    <TextBlock x:Name="JobLabel" TextTrimming="CharacterEllipsis" FontSize="13"/>
+                    <ProgressBar x:Name="JobProgress" Maximum="1"/>
+                </StackPanel>
+                <Button Grid.Column="1" x:Name="OpenJobsButton" Click="JobCenter_Click"/>
+                <Button Grid.Column="2" x:Name="JobCancel" Click="JobCancel_Click"/>
             </Grid>
         </Grid>
 
@@ -335,6 +455,7 @@
                     </controls:SettingsCard.Description>
                     <Button x:Name="ChangeFolderButton" Content="更改" Click="ChangeFolder_Click"/>
                 </controls:SettingsCard>
+                <controls:SettingsCard x:Name="FfmpegCard" Header="FFmpeg"/>
 
                 <TextBlock x:Name="SecLan" Text="局域网" Style="{StaticResource BodyStrongTextBlockStyle}" Margin="1,16,0,8"/>
                 <controls:SettingsCard x:Name="LanCard" Header="局域网访问" Description="同一网络可控制录制、改设置并回放成片">
@@ -343,7 +464,14 @@
                     </controls:SettingsCard.HeaderIcon>
                     <ToggleSwitch x:Name="LanPlaybackBox" OnContent="" OffContent="" Toggled="LanPlaybackBox_Toggled"/>
                 </controls:SettingsCard>
-                                <controls:SettingsCard x:Name="LanPortCard" Header="监听端口" Description="出厂默认 12345，范围 1–65535">
+                <controls:SettingsCard x:Name="LanAccessCard" Header="远程权限">
+                    <ComboBox x:Name="LanAccessBox" MinWidth="126" SelectionChanged="LanAccessBox_Changed">
+                        <ComboBoxItem x:Name="LanAccessView"/>
+                        <ComboBoxItem x:Name="LanAccessControl"/>
+                        <ComboBoxItem x:Name="LanAccessManage"/>
+                    </ComboBox>
+                </controls:SettingsCard>
+                <controls:SettingsCard x:Name="LanPortCard" Header="监听端口" Description="出厂默认 12345，范围 1–65535">
                     <controls:SettingsCard.HeaderIcon>
                         <FontIcon Glyph="&#xE8A7;"/>
                     </controls:SettingsCard.HeaderIcon>
@@ -373,7 +501,22 @@
                     <controls:SettingsCard.Description>
                         <TextBlock x:Name="LanAddressText" Text="未开启" TextWrapping="Wrap"/>
                     </controls:SettingsCard.Description>
-                    <Button x:Name="LanCopyButton" Content="复制" Click="LanCopy_Click"/>
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <Button x:Name="LanQrButton" Content="二维码" Click="LanQr_Click"/>
+                        <Button x:Name="LanCopyButton" Content="复制" Click="LanCopy_Click"/>
+                    </StackPanel>
+                </controls:SettingsCard>
+                <controls:SettingsCard x:Name="ApprovalCard" Header="逐台审批">
+                    <ToggleSwitch x:Name="ApprovalSwitch" OnContent="" OffContent="" Toggled="DevicePolicyChanged"/>
+                </controls:SettingsCard>
+                <controls:SettingsCard x:Name="DevicesCard" Header="设备管理">
+                    <Button x:Name="DevicesButton" Click="Devices_Click" Content="查看"/>
+                </controls:SettingsCard>
+                <controls:SettingsCard x:Name="RemotePreviewCard" Header="允许主屏预览">
+                    <ToggleSwitch x:Name="RemotePreviewSwitch" OnContent="" OffContent="" Toggled="DevicePolicyChanged"/>
+                </controls:SettingsCard>
+                <controls:SettingsCard x:Name="LanActivityCard" Header="远程操作记录">
+                    <Button x:Name="LanActivityButton" Content="查看" Click="LanActivity_Click"/>
                 </controls:SettingsCard>
 
                 <TextBlock x:Name="SecAudio" Text="声音" Style="{StaticResource BodyStrongTextBlockStyle}" Margin="1,16,0,4"/>
@@ -411,6 +554,18 @@
                 </controls:SettingsCard>
 
                 <TextBlock x:Name="SecQuality" Text="画质" Style="{StaticResource BodyStrongTextBlockStyle}" Margin="1,16,0,4"/>
+                <controls:SettingsCard x:Name="PresetCard" Header="录制预设">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <ComboBox x:Name="PresetBox" Width="142" DisplayMemberPath="Name" SelectionChanged="PresetBox_Changed"/>
+                        <Button x:Name="ApplyPresetButton" Content="应用" IsEnabled="False" Click="ApplyPreset_Click"/>
+                        <Button x:Name="SavePresetButton" Click="SavePreset_Click">
+                            <SymbolIcon Symbol="Save"/>
+                        </Button>
+                        <Button x:Name="DeletePresetButton" IsEnabled="False" Click="DeletePreset_Click">
+                            <SymbolIcon Symbol="Delete"/>
+                        </Button>
+                    </StackPanel>
+                </controls:SettingsCard>
                 <controls:SettingsCard x:Name="FormatCard" Header="录制格式" Description="只录音时仍是 m4a">
                     <ComboBox x:Name="FormatBox" MinWidth="120" SelectionChanged="FormatBox_Changed"/>
                 </controls:SettingsCard>
@@ -641,11 +796,17 @@
                 </controls:SettingsCard>
 
                 <TextBlock x:Name="SecAbout" Text="关于" Style="{StaticResource BodyStrongTextBlockStyle}" Margin="1,16,0,4"/>
-                <controls:SettingsExpander x:Name="AboutExpander" Header="Luma" Description="1.0.0">
+                <controls:SettingsExpander x:Name="AboutExpander" Header="Luma">
                     <controls:SettingsExpander.HeaderIcon>
                         <FontIcon Glyph="&#xE946;"/>
                     </controls:SettingsExpander.HeaderIcon>
                     <controls:SettingsExpander.Items>
+                        <controls:SettingsCard x:Name="UpdateCard" Header="检查更新">
+                            <Button x:Name="UpdateButton" Content="检查更新" Click="Update_Click"/>
+                        </controls:SettingsCard>
+                        <controls:SettingsCard x:Name="AutoUpdateCard" Header="自动检查更新">
+                            <ToggleSwitch x:Name="AutoUpdateSwitch" OnContent="" OffContent="" Toggled="AutoUpdate_Toggled"/>
+                        </controls:SettingsCard>
                         <controls:SettingsCard x:Name="PrivacyCard" Header="隐私协议" IsClickEnabled="True" Click="PrivacyCard_Click"/>
                         <controls:SettingsCard x:Name="TermsCard" Header="使用条款" IsClickEnabled="True" Click="TermsCard_Click"/>
                         <controls:SettingsCard x:Name="ProjectCard" Header="项目主页" IsClickEnabled="True" Click="ProjectCard_Click"/>
@@ -657,7 +818,7 @@
             </Grid>
         </ScrollViewer>
 
-        <Grid x:Name="BusyMask" Grid.RowSpan="2" Visibility="Collapsed" IsHitTestVisible="True"
+        <Grid x:Name="BusyMask" Grid.RowSpan="3" Visibility="Collapsed" IsHitTestVisible="True"
               Background="{ThemeResource SmokeFillColorDefaultBrush}"
               AutomationProperties.Name="正在处理中">
             <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="12">
@@ -666,9 +827,10 @@
             </StackPanel>
         </Grid>
 
-        <Grid x:Name="BannerHost" Grid.Row="1" VerticalAlignment="Top" Canvas.ZIndex="10">
+        <ScrollViewer x:Name="BannerHost" Grid.Row="1" VerticalAlignment="Top" Canvas.ZIndex="10" Visibility="Collapsed"
+                      MaxHeight="144" VerticalScrollBarVisibility="Auto">
             <InfoBar x:Name="HomeInfoBar" IsClosable="True" IsOpen="False"
-                     Visibility="Collapsed" Margin="12,8,12,0" Closed="HomeInfoBar_Closed"/>
-        </Grid>
+                     Visibility="Collapsed" Margin="12,6,12,6" Closed="HomeInfoBar_Closed"/>
+        </ScrollViewer>
     </Grid>
 </Window>

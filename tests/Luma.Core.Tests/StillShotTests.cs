@@ -36,6 +36,7 @@ public sealed class StillShotTests
     }
 
     [Fact]
+    [Trait("Category", "DesktopCapture")]
     public void Capture_png_matches_the_requested_rectangle()
     {
         var png = StillShot.CapturePng(0, 0, 32, 24);
@@ -47,6 +48,7 @@ public sealed class StillShotTests
     }
 
     [Fact]
+    [Trait("Category", "DesktopCapture")]
     public void Desktop_frame_crop_matches_the_selection()
     {
         using var frame = StillShot.CaptureDesktop([(0, 0, 64, 48)]);
@@ -86,6 +88,7 @@ public sealed class StillShotTests
     }
 
     [Fact]
+    [Trait("Category", "DesktopCapture")]
     public void Save_writes_png_and_rejects_a_blocked_folder()
     {
         var folder = Path.Combine(Path.GetTempPath(), "luma-shot-" + Guid.NewGuid().ToString("N"));

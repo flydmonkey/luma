@@ -40,11 +40,11 @@ Name: "ja"; MessagesFile: "languages\Japanese.isl"
 Name: "ko"; MessagesFile: "languages\Korean.isl"
 
 [CustomMessages]
-en.StillRunning=Luma is still running and could not be closed. End Luma.exe and Luma.ObsHost.exe in Task Manager, then run the installer again.
-zh.StillRunning=无法结束正在运行的 Luma。请在任务管理器中结束 Luma.exe 和 Luma.ObsHost.exe 后重新安装。
-zht.StillRunning=無法結束正在執行的 Luma。請在工作管理員中結束 Luma.exe 和 Luma.ObsHost.exe 後重新安裝。
-ja.StillRunning=実行中の Luma を終了できません。タスク マネージャーで Luma.exe と Luma.ObsHost.exe を終了してから、もう一度インストーラーを実行してください。
-ko.StillRunning=실행 중인 Luma를 끝낼 수 없습니다. 작업 관리자에서 Luma.exe와 Luma.ObsHost.exe를 끝낸 다음 설치 프로그램을 다시 실행하세요.
+en.StillRunning=Exit Luma from the system tray and wait for recordings and jobs to finish before installing.
+zh.StillRunning=请从系统托盘退出 Luma，等待录制保存和后期任务完成后再安装。
+zht.StillRunning=請從系統匣結束 Luma，等候錄製儲存和後製工作完成後再安裝。
+ja.StillRunning=システムトレイから Luma を終了し、録画の保存と処理が完了してからインストールしてください。
+ko.StillRunning=시스템 트레이에서 Luma를 종료하고 녹화 저장과 작업이 완료된 후 설치하세요.
 
 [Files]
 Source: "{#PublishDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -66,27 +66,9 @@ begin
     Result := ResultCode = 0;
 end;
 
-procedure StopImage(const ImageName: String);
-var
-  ResultCode: Integer;
-begin
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM ' + ImageName, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-end;
-
 function PrepareToInstall(var NeedsRestart: Boolean): String;
-var
-  Attempt: Integer;
 begin
   Result := '';
-  StopImage('Luma.exe');
-  StopImage('Luma.ObsHost.exe');
-  for Attempt := 1 to 10 do
-  begin
-    if (not ImageRunning('Luma.exe')) and (not ImageRunning('Luma.ObsHost.exe')) then
-      Exit;
-    StopImage('Luma.exe');
-    StopImage('Luma.ObsHost.exe');
-    Sleep(300);
-  end;
-  Result := CustomMessage('StillRunning');
+  if ImageRunning('Luma.exe') or ImageRunning('Luma.ObsHost.exe') then
+    Result := CustomMessage('StillRunning');
 end;

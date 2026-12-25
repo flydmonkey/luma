@@ -4,12 +4,16 @@ const api = (path, opts = {}) => fetch("/api/v1" + path, {
   keepalive: true,
   ...opts
 }).then(async (res) => {
+  if (res.status === 401) location.reload();
+  if (res.status === 403) throw new Error(t("access.denied"));
   const json = await res.json().catch(() => ({ ok: false, error: t("api.bad") }));
   if (!json.ok) throw new Error(json.error || t("api.fail"));
   return json.data;
 });
 
 const state = {
+  access: "View",
+  operations: "jobs",
   page: "record",
   mode: "fullscreen",
   settings: null,
@@ -21,10 +25,13 @@ const state = {
   windowId: null,
   displayId: "0",
   items: [],
+  libraryPage: 1,
   selectedIds: [],
   selectedId: null,
   selectAnchor: null,
   previewId: null,
+  recordingId: null,
+  pendingStop: null,
   lastSaved: null,
   countTimer: 0,
   poll: 0
@@ -32,6 +39,42 @@ const state = {
 
 const I18N = {
   en: {
+    "rec.black": "The captured screen appears black.",
+    "rec.unverified": "Saved without verification",
+    "rec.movFallback": "MOV export failed. The MKV recording was kept.",
+    "rec.saveFailed": "Could not save the recording",
+    "rec.changed": "The recording changed. Check the library for the previous recording.",
+    "rec.drops": "The encoder is dropping frames.",
+    "rec.silence": "No sound detected.",
+    "page.operations": "Jobs and activity",
+    "lib.search": "Search recordings",
+    "lib.since": "Since",
+    "lib.sort": "Sort by",
+    "lib.newest": "Newest first",
+    "lib.largest": "Largest first",
+    "lib.reset": "Clear",
+    "lib.previous": "Previous",
+    "lib.next": "Next",
+    "lib.range": "{0}–{1} of {2}",
+    "lib.noMatches": "No recordings match these filters.",
+    "job.retry": "Retry",
+    "screen.open": "Preview primary screen",
+    "screen.close": "Stop preview",
+    "screen.failed": "Preview unavailable",
+    "job.retried": "Retry queued",
+    "operations.jobs": "Media jobs",
+    "operations.activity": "Activity",
+    "operations.empty": "No entries yet",
+    "operations.done": "Done",
+    "operations.merge": "Merge",
+    "operations.subtitle": "Subtitles",
+    "operations.music": "Music",
+    "access.View": "View only · Recording status and saved media",
+    "access.Control": "Recording controls · The desktop chooses the target",
+    "lib.recycle": "Move saved files to the Windows Recycle Bin?",
+    "lib.missing.remove": "Remove the missing entries from the library?",
+    "lib.recycle.mixed": "Move existing files to the Recycle Bin and remove missing entries?",
+    "access.denied": "This action is unavailable at your access level.",
     "page.record": "Record", "page.library": "Library", "page.settings": "Settings",
     "nav.library": "Library", "nav.settings": "Settings", "nav.back": "Back",
     "mode.fullscreen": "Display", "mode.region": "Region", "mode.window": "Window",
@@ -101,7 +144,7 @@ const I18N = {
     "sum.sys.on": "Sys on", "sum.sys.off": "Sys off", "sum.mic.on": "Mic on", "sum.mic.off": "Mic off",
     "quality.sd": "720p", "quality.hd": "1080p", "quality.qhd": "1440p", "quality.uhd": "4K",
     "rec.need.target": "Pick a target first.", "rec.need.region": "Pick a region first.",
-    "rec.processing": "Processing", "rec.saved": "Saved", "modes.aria": "Capture mode",
+    "rec.paused": "Paused", "rec.processing": "Processing", "rec.saved": "Saved", "modes.aria": "Capture mode",
     "lib.preview": "Preview", "lib.rename": "Rename", "lib.delete": "Delete", "lib.folder": "Open folder",
     "lib.more": "More", "lib.repair": "Repair",
     "lib.refresh": "Refresh", "lib.empty": "No videos yet",
@@ -116,10 +159,48 @@ const I18N = {
     "lib.repairing": "Repairing…", "lib.compressing": "Compressing…", "lib.trimming": "Trimming…",
     "lib.repaired": "Repaired", "lib.compress.exported": "Exported compressed file",
     "lib.trim.exported": "Exported trim",
-    "job.fail": "Job failed.", "job.timeout": "Job did not finish.",
+    "job.fail": "Job failed.", "job.queued": "Queued", "job.cancelled": "Job cancelled",
+    "job.remaining": "About {0} left", "job.cancelling": "Cancelling…",
+    "rec.hardware": "Hardware", "rec.software": "Software", "rec.skipped": "{0} frames skipped",
     "api.bad": "Could not parse the response.", "api.fail": "Request failed."
   },
   "zh-Hans": {
+    "rec.black": "检测到录制画面持续黑屏。",
+    "rec.drops": "检测到持续掉帧。",
+    "rec.silence": "未检测到声音。",
+    "rec.unverified": "文件已保留，尚未验证",
+    "rec.movFallback": "MOV 导出失败，已保留 MKV 原片。",
+    "rec.saveFailed": "录制保存失败",
+    "rec.changed": "录制已切换，请在素材库中查看上一次录制。",
+    "page.operations": "任务与记录",
+    "lib.search": "搜索文件名",
+    "lib.since": "起始日期",
+    "lib.sort": "排序",
+    "lib.newest": "最新优先",
+    "lib.largest": "最大优先",
+    "lib.reset": "重置",
+    "lib.previous": "上一页",
+    "lib.next": "下一页",
+    "lib.range": "第 {0}–{1} 条，共 {2} 条",
+    "lib.noMatches": "没有符合条件的录制。",
+    "job.retry": "重试",
+    "screen.open": "预览主屏幕",
+    "screen.close": "停止预览",
+    "screen.failed": "主屏幕预览不可用",
+    "job.retried": "已加入重试队列",
+    "operations.jobs": "后期任务",
+    "operations.activity": "操作记录",
+    "operations.empty": "暂无记录",
+    "operations.done": "已完成",
+    "operations.merge": "合并",
+    "operations.subtitle": "字幕",
+    "operations.music": "配乐",
+    "access.View": "仅查看 · 录制状态与已保存的成片",
+    "access.Control": "录制控制 · 录制目标由桌面端选择",
+    "lib.recycle": "将成片移至 Windows 回收站？",
+    "lib.missing.remove": "从片库移除已缺失的记录？",
+    "lib.recycle.mixed": "将现有成片移至回收站，并移除已缺失的记录？",
+    "access.denied": "当前远程权限不允许此操作。",
     "page.record": "录制", "page.library": "我的视频", "page.settings": "设置",
     "nav.library": "我的视频", "nav.settings": "设置", "nav.back": "返回",
     "mode.fullscreen": "显示器", "mode.region": "区域", "mode.window": "窗口",
@@ -189,7 +270,7 @@ const I18N = {
     "sum.sys.on": "系统声开", "sum.sys.off": "系统声关", "sum.mic.on": "麦开", "sum.mic.off": "麦关",
     "quality.sd": "标清 720p", "quality.hd": "高清 1080p", "quality.qhd": "超清 1440p", "quality.uhd": "蓝光 4K",
     "rec.need.target": "请先选择要录制的目标。", "rec.need.region": "请先选择要录制的区域。",
-    "rec.processing": "正在处理中", "rec.saved": "已保存", "modes.aria": "采集模式",
+    "rec.paused": "已暂停", "rec.processing": "正在处理中", "rec.saved": "已保存", "modes.aria": "采集模式",
     "lib.preview": "预览", "lib.rename": "重命名", "lib.delete": "删除", "lib.folder": "打开目录",
     "lib.more": "更多", "lib.repair": "修复",
     "lib.refresh": "刷新", "lib.empty": "还没有成片",
@@ -204,10 +285,48 @@ const I18N = {
     "lib.repairing": "正在修复…", "lib.compressing": "正在压缩…", "lib.trimming": "正在剪切…",
     "lib.repaired": "已修复", "lib.compress.exported": "已导出压缩文件",
     "lib.trim.exported": "已导出剪切文件",
-    "job.fail": "作业失败。", "job.timeout": "作业未结束。",
+    "job.fail": "任务失败。", "job.queued": "排队中", "job.cancelled": "任务已取消",
+    "job.remaining": "预计剩余 {0}", "job.cancelling": "正在取消…",
+    "rec.hardware": "硬件编码", "rec.software": "软件编码", "rec.skipped": "丢帧 {0}",
     "api.bad": "无法解析响应。", "api.fail": "请求失败。"
   },
   "zh-Hant": {
+    "rec.black": "偵測到錄製畫面持續黑屏。",
+    "rec.drops": "偵測到持續掉幀。",
+    "rec.silence": "未偵測到聲音。",
+    "rec.unverified": "檔案已保留，尚未驗證",
+    "rec.movFallback": "MOV 匯出失敗，已保留 MKV 原始檔。",
+    "rec.saveFailed": "錄製儲存失敗",
+    "rec.changed": "錄製已切換，請在媒體庫中查看上一次錄製。",
+    "page.operations": "工作與記錄",
+    "lib.search": "搜尋檔名",
+    "lib.since": "起始日期",
+    "lib.sort": "排序",
+    "lib.newest": "最新優先",
+    "lib.largest": "最大優先",
+    "lib.reset": "重設",
+    "lib.previous": "上一頁",
+    "lib.next": "下一頁",
+    "lib.range": "第 {0}–{1} 筆，共 {2} 筆",
+    "lib.noMatches": "沒有符合條件的錄製。",
+    "job.retry": "重試",
+    "screen.open": "預覽主螢幕",
+    "screen.close": "停止預覽",
+    "screen.failed": "主螢幕預覽無法使用",
+    "job.retried": "已加入重試佇列",
+    "operations.jobs": "後製工作",
+    "operations.activity": "操作記錄",
+    "operations.empty": "尚無記錄",
+    "operations.done": "已完成",
+    "operations.merge": "合併",
+    "operations.subtitle": "字幕",
+    "operations.music": "配樂",
+    "access.View": "僅檢視 · 錄製狀態與已儲存的影片",
+    "access.Control": "錄製控制 · 由桌面端選擇錄製目標",
+    "lib.recycle": "將影片移至 Windows 資源回收筒？",
+    "lib.missing.remove": "從片庫移除已遺失的項目？",
+    "lib.recycle.mixed": "將現有影片移至資源回收筒，並移除已遺失的項目？",
+    "access.denied": "目前的遠端權限不允許這項操作。",
     "page.record": "錄製", "page.library": "我的影片", "page.settings": "設定",
     "nav.library": "我的影片", "nav.settings": "設定", "nav.back": "返回",
     "mode.fullscreen": "顯示器", "mode.region": "區域", "mode.window": "視窗",
@@ -277,7 +396,7 @@ const I18N = {
     "sum.sys.on": "系統聲開", "sum.sys.off": "系統聲關", "sum.mic.on": "麥開", "sum.mic.off": "麥關",
     "quality.sd": "標清 720p", "quality.hd": "高清 1080p", "quality.qhd": "超清 1440p", "quality.uhd": "藍光 4K",
     "rec.need.target": "請先選擇要錄製的目標。", "rec.need.region": "請先選擇要錄製的區域。",
-    "rec.processing": "正在處理中", "rec.saved": "已儲存", "modes.aria": "擷取模式",
+    "rec.paused": "已暫停", "rec.processing": "正在處理中", "rec.saved": "已儲存", "modes.aria": "擷取模式",
     "lib.preview": "預覽", "lib.rename": "重新命名", "lib.delete": "刪除", "lib.folder": "開啟目錄",
     "lib.more": "更多", "lib.repair": "修復",
     "lib.refresh": "重新整理", "lib.empty": "還沒有成片",
@@ -292,10 +411,48 @@ const I18N = {
     "lib.repairing": "正在修復…", "lib.compressing": "正在壓縮…", "lib.trimming": "正在剪輯…",
     "lib.repaired": "已修復", "lib.compress.exported": "已匯出壓縮檔",
     "lib.trim.exported": "已匯出剪輯檔",
-    "job.fail": "作業失敗。", "job.timeout": "作業未結束。",
+    "job.fail": "工作失敗。", "job.queued": "排隊中", "job.cancelled": "工作已取消",
+    "job.remaining": "預計剩餘 {0}", "job.cancelling": "正在取消…",
+    "rec.hardware": "硬體編碼", "rec.software": "軟體編碼", "rec.skipped": "掉幀 {0}",
     "api.bad": "無法解析回應。", "api.fail": "請求失敗。"
   },
   ja: {
+    "rec.black": "録画画面が黒い状態です。",
+    "rec.drops": "フレーム落ちが続いています。",
+    "rec.silence": "音声が検出されません。",
+    "rec.unverified": "保存しました（未検証）",
+    "rec.movFallback": "MOV の書き出しに失敗したため、元の MKV を残しました。",
+    "rec.saveFailed": "録画を保存できませんでした",
+    "rec.changed": "録画が切り替わりました。前の録画はライブラリで確認してください。",
+    "page.operations": "ジョブと履歴",
+    "lib.search": "ファイル名で検索",
+    "lib.since": "開始日",
+    "lib.sort": "並び順",
+    "lib.newest": "新しい順",
+    "lib.largest": "サイズが大きい順",
+    "lib.reset": "リセット",
+    "lib.previous": "前へ",
+    "lib.next": "次へ",
+    "lib.range": "{2} 件中 {0}–{1} 件",
+    "lib.noMatches": "条件に一致する録画はありません。",
+    "job.retry": "再試行",
+    "screen.open": "メイン画面を表示",
+    "screen.close": "プレビューを停止",
+    "screen.failed": "プレビューできません",
+    "job.retried": "再試行をキューに追加しました",
+    "operations.jobs": "メディア処理",
+    "operations.activity": "操作履歴",
+    "operations.empty": "項目はまだありません",
+    "operations.done": "完了",
+    "operations.merge": "結合",
+    "operations.subtitle": "字幕",
+    "operations.music": "音楽",
+    "access.View": "閲覧のみ · 録画状態と保存済み動画",
+    "access.Control": "録画操作 · 対象はデスクトップで選択します",
+    "lib.recycle": "保存済みの動画を Windows のごみ箱に移動しますか？",
+    "lib.missing.remove": "見つからない項目をライブラリから削除しますか？",
+    "lib.recycle.mixed": "動画をごみ箱に移動し、見つからない項目を削除しますか？",
+    "access.denied": "現在の権限ではこの操作はできません。",
     "page.record": "録画", "page.library": "ライブラリ", "page.settings": "設定",
     "nav.library": "ライブラリ", "nav.settings": "設定", "nav.back": "戻る",
     "mode.fullscreen": "画面", "mode.region": "範囲", "mode.window": "ウィンドウ",
@@ -365,7 +522,7 @@ const I18N = {
     "sum.sys.on": "システムオン", "sum.sys.off": "システムオフ", "sum.mic.on": "マイクオン", "sum.mic.off": "マイクオフ",
     "quality.sd": "720p", "quality.hd": "1080p", "quality.qhd": "1440p", "quality.uhd": "4K",
     "rec.need.target": "先に対象を選んでください。", "rec.need.region": "先に範囲を選んでください。",
-    "rec.processing": "処理中", "rec.saved": "保存しました", "modes.aria": "取り込みモード",
+    "rec.paused": "一時停止中", "rec.processing": "処理中", "rec.saved": "保存しました", "modes.aria": "取り込みモード",
     "lib.preview": "プレビュー", "lib.rename": "名前変更", "lib.delete": "削除", "lib.folder": "フォルダを開く",
     "lib.more": "その他", "lib.repair": "修復",
     "lib.refresh": "更新", "lib.empty": "まだ映像がありません",
@@ -380,10 +537,48 @@ const I18N = {
     "lib.repairing": "修復中…", "lib.compressing": "圧縮中…", "lib.trimming": "切り取り中…",
     "lib.repaired": "修復しました", "lib.compress.exported": "圧縮を書き出し",
     "lib.trim.exported": "切り取りを書き出し",
-    "job.fail": "ジョブに失敗しました。", "job.timeout": "ジョブが終わりません。",
+    "job.fail": "ジョブに失敗しました。", "job.queued": "待機中", "job.cancelled": "ジョブをキャンセルしました",
+    "job.remaining": "残り約 {0}", "job.cancelling": "キャンセル中…",
+    "rec.hardware": "ハードウェア", "rec.software": "ソフトウェア", "rec.skipped": "スキップ {0} フレーム",
     "api.bad": "応答を解析できません。", "api.fail": "リクエストに失敗しました。"
   },
   ko: {
+    "rec.black": "녹화 화면이 계속 검은색입니다.",
+    "rec.drops": "프레임 손실이 계속됩니다.",
+    "rec.silence": "소리가 감지되지 않습니다.",
+    "rec.unverified": "저장됨 (미검증)",
+    "rec.movFallback": "MOV 내보내기에 실패하여 원본 MKV를 보관했습니다.",
+    "rec.saveFailed": "녹화를 저장하지 못했습니다",
+    "rec.changed": "녹화가 변경되었습니다. 라이브러리에서 이전 녹화를 확인하세요.",
+    "page.operations": "작업 및 기록",
+    "lib.search": "파일 이름 검색",
+    "lib.since": "시작일",
+    "lib.sort": "정렬",
+    "lib.newest": "최신순",
+    "lib.largest": "크기순",
+    "lib.reset": "초기화",
+    "lib.previous": "이전",
+    "lib.next": "다음",
+    "lib.range": "총 {2}개 중 {0}–{1}",
+    "lib.noMatches": "필터와 일치하는 녹화가 없습니다.",
+    "job.retry": "다시 시도",
+    "screen.open": "주 화면 미리 보기",
+    "screen.close": "미리 보기 중지",
+    "screen.failed": "미리 보기를 사용할 수 없습니다",
+    "job.retried": "다시 시도 대기열에 추가했습니다",
+    "operations.jobs": "미디어 작업",
+    "operations.activity": "작업 기록",
+    "operations.empty": "아직 항목이 없습니다",
+    "operations.done": "완료",
+    "operations.merge": "병합",
+    "operations.subtitle": "자막",
+    "operations.music": "음악",
+    "access.View": "보기 전용 · 녹화 상태 및 저장된 영상",
+    "access.Control": "녹화 제어 · 대상은 데스크톱에서 선택합니다",
+    "lib.recycle": "저장된 영상을 Windows 휴지통으로 이동할까요?",
+    "lib.missing.remove": "누락된 항목을 보관함에서 지울까요?",
+    "lib.recycle.mixed": "영상을 휴지통으로 옮기고 누락된 항목을 지울까요?",
+    "access.denied": "현재 원격 권한으로는 이 작업을 수행할 수 없습니다.",
     "page.record": "녹화", "page.library": "보관함", "page.settings": "설정",
     "nav.library": "보관함", "nav.settings": "설정", "nav.back": "뒤로",
     "mode.fullscreen": "화면", "mode.region": "영역", "mode.window": "창",
@@ -453,7 +648,7 @@ const I18N = {
     "sum.sys.on": "시스템 켜짐", "sum.sys.off": "시스템 꺼짐", "sum.mic.on": "마이크 켜짐", "sum.mic.off": "마이크 꺼짐",
     "quality.sd": "720p", "quality.hd": "1080p", "quality.qhd": "1440p", "quality.uhd": "4K",
     "rec.need.target": "먼저 대상을 선택하세요.", "rec.need.region": "먼저 영역을 선택하세요.",
-    "rec.processing": "처리 중", "rec.saved": "저장됨", "modes.aria": "캡처 모드",
+    "rec.paused": "일시정지됨", "rec.processing": "처리 중", "rec.saved": "저장됨", "modes.aria": "캡처 모드",
     "lib.preview": "미리보기", "lib.rename": "이름 바꾸기", "lib.delete": "삭제", "lib.folder": "폴더 열기",
     "lib.more": "더보기", "lib.repair": "복구",
     "lib.refresh": "새로고침", "lib.empty": "아직 영상이 없습니다",
@@ -468,7 +663,9 @@ const I18N = {
     "lib.repairing": "복구 중…", "lib.compressing": "압축 중…", "lib.trimming": "자르는 중…",
     "lib.repaired": "복구됨", "lib.compress.exported": "압축 내보냄",
     "lib.trim.exported": "자른 파일 내보냄",
-    "job.fail": "작업 실패.", "job.timeout": "작업이 끝나지 않음.",
+    "job.fail": "작업 실패.", "job.queued": "대기 중", "job.cancelled": "작업 취소됨",
+    "job.remaining": "약 {0} 남음", "job.cancelling": "취소 중…",
+    "rec.hardware": "하드웨어", "rec.software": "소프트웨어", "rec.skipped": "건너뛴 프레임 {0}개",
     "api.bad": "응답을 해석할 수 없습니다.", "api.fail": "요청 실패."
   }
 };
@@ -489,6 +686,7 @@ function tf(key, ...args) {
 function applyChromeI18n() {
   document.documentElement.lang = uiLang();
   document.title = "Luma";
+  $("libSearch").placeholder = t("lib.search");
   document.querySelectorAll("[data-i18n]").forEach((el) => {
     el.textContent = t(el.dataset.i18n);
   });
@@ -658,6 +856,7 @@ function enhanceCombo(select) {
 function formatSize(bytes) {
   const n = Number(bytes);
   if (!Number.isFinite(n) || n <= 0) return "";
+  if (n >= 1024 ** 3) return (n / 1024 ** 3).toFixed(2) + " GB";
   if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + " MB";
   return Math.max(1, Math.round(n / 1024)) + " KB";
 }
@@ -699,7 +898,7 @@ function readHash() {
   if (raw.startsWith("library/")) {
     return { page: "library", previewId: decodeURIComponent(raw.slice(8)) };
   }
-  if (raw === "library" || raw === "settings" || raw === "record") {
+  if (raw === "library" || raw === "record" || (state.access === "Manage" && ["settings", "operations"].includes(raw))) {
     return { page: raw, previewId: null };
   }
   return { page: "record", previewId: null };
@@ -707,14 +906,20 @@ function readHash() {
 
 function showPage() {
   const { page, previewId } = readHash();
+  clearTimeout(librarySearchTimer);
+  libraryRequest?.abort();
+  state.durationProbe = (state.durationProbe || 0) + 1;
+  if (state.previewId) $("previewPlayer").replaceChildren();
   if (state.page === "settings" && page !== "settings") {
     saveSettingsFromForm().catch((err) => toast(err.message));
   }
+  if (page !== "record") stopScreen();
   state.page = page;
   state.previewId = previewId;
   $("recordPage").hidden = page !== "record";
   $("libraryPage").hidden = page !== "library";
   $("settingsPage").hidden = page !== "settings";
+  $("operationsPage").hidden = page !== "operations";
   $("pageLabel").textContent = t("page." + page);
   $("backBtn").hidden = page === "record";
   if ($("shell")) {
@@ -723,6 +928,7 @@ function showPage() {
   }
   applyChromeI18n();
   if (page === "record") refreshSession();
+  if (page === "operations") loadOperations();
   if (page === "library") loadLibrary();
   if (page === "settings") renderSettings();
 }
@@ -741,7 +947,15 @@ async function loadSettings() {
   enhanceCombo($("homeQuality"));
 }
 
-async function patch(body) {
+// Keep responses ordered when a shortcut is changed again before the first write completes.
+let settingsWrite = Promise.resolve();
+function patch(body) {
+  const request = settingsWrite.then(() => applyPatch(body));
+  settingsWrite = request.catch(() => {});
+  return request;
+}
+
+async function applyPatch(body) {
   const prevLang = state.settings?.resolvedLanguage;
   state.settings = await api("/settings", { method: "PATCH", body: JSON.stringify(body) });
   applyTheme();
@@ -807,7 +1021,7 @@ function idleSummary() {
 }
 
 function updateIdleSummary() {
-  if (state.session === "recording" || state.session === "paused") return;
+  if (state.session !== "idle") return;
   $("status").hidden = false;
   $("status").textContent = idleSummary();
 }
@@ -962,12 +1176,35 @@ function showLive(live) {
 
 function renderSession(data) {
   const session = data?.session || {};
+  state.recordingId = session.recordingId;
+  showStopResult(session);
+  if (state.access !== "Manage") state.mode = data?.target?.mode || "fullscreen";
   state.session = session.state || "idle";
   const live = state.session === "recording" || state.session === "paused";
   showLive(live);
+  $("startBtn").disabled = state.session === "stopping";
   $("elapsed").textContent = session.elapsed || "00:00:00";
-  $("status").hidden = live;
-  if (!live) $("status").textContent = idleSummary();
+  const details = [];
+  const alerts = [];
+  if (live) {
+    if (state.session === "paused") details.push(t("rec.paused"));
+    if (data?.target?.mode !== "audio") {
+      if (typeof session.usedHardware === "boolean") details.push(t(session.usedHardware ? "rec.hardware" : "rec.software"));
+      if (session.effectiveFps > 0) details.push(Number(session.effectiveFps).toFixed(1) + " fps");
+      if (Number.isFinite(session.skippedFrames)) details.push(tf("rec.skipped", session.skippedFrames));
+    }
+    if (session.sizeBytes > 0) details.push(formatSize(session.sizeBytes));
+    if (session.blackScreen) alerts.push(t("rec.black"));
+    if (session.sustainedFrameDrops) alerts.push(t("rec.drops"));
+    if (session.audioSilent) alerts.push(t("rec.silence"));
+  } else {
+    details.push(state.session === "stopping" ? t("rec.processing") :
+      state.access === "Manage" ? idleSummary() : t("mode." + state.mode));
+  }
+  $("recordWarning").textContent = alerts.join(" ");
+  $("recordWarning").hidden = alerts.length === 0;
+  $("status").textContent = details.join("  ·  ");
+  $("status").hidden = !details.length;
   $("pauseBtn").textContent = state.session === "paused" ? t("home.resume") : t("home.pause");
 }
 
@@ -983,6 +1220,8 @@ async function refreshSession() {
 }
 
 function hideSessionOverlay() {
+  state.pendingStop = null;
+  state.lastSaved = null;
   $("sessionOverlay").hidden = true;
   $("processingPanel").hidden = true;
   $("savedPanel").hidden = true;
@@ -994,14 +1233,18 @@ function showProcessingOverlay() {
   $("savedPanel").hidden = true;
 }
 
-function showSavedOverlay(saved) {
-  if (!saved?.name) {
-    hideSessionOverlay();
-    return;
-  }
+function showStopResult(session) {
+  if (!state.pendingStop) return;
+  const changed = session.recordingId !== state.pendingStop;
+  if (!changed && !session.saveState) return;
+  const saved = !changed && session.saveState !== "failed" ? session.lastSaved : null;
+  state.pendingStop = null;
   state.lastSaved = saved;
-  $("savedFile").textContent = saved.name;
-  const warn = String(saved.warning || "").trim();
+  $("savedTitle").textContent = t(changed ? "rec.changed" : !saved ? "rec.saveFailed" :
+    saved.verified ? "rec.saved" : "rec.unverified");
+  $("savedFile").textContent = saved?.name || "";
+  $("savedPreview").hidden = !saved?.id;
+  const warn = saved?.warning || (saved && session.saveState === "movFallback" ? t("rec.movFallback") : "");
   $("savedWarning").textContent = warn;
   $("savedWarning").hidden = !warn;
   $("sessionOverlay").hidden = false;
@@ -1013,49 +1256,20 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function sameRecording(item, fileName) {
-  const stem = fileStem(fileName);
-  return !!item && (item.id === fileName || item.name === fileName || item.name === stem);
-}
-
-async function waitForFinishedRecording() {
-  const stopBy = Date.now() + 120000;
-  let saved = null;
-  while (Date.now() < stopBy) {
-    const data = await api("/session");
-    renderSession(data);
-    const session = data?.session || {};
-    if (session.lastSaved?.name) saved = session.lastSaved;
-    if (session.state === "idle") break;
-    await sleep(300);
-  }
-  if (!saved?.name) return { ready: false };
-  const readyBy = Date.now() + 20000;
-  while (Date.now() < readyBy) {
-    const items = (await api("/library")) || [];
-    const item = items.find((entry) => sameRecording(entry, saved.name));
-    if (item?.missing) return { ready: false, missing: true, saved };
-    if (item && Number(item.length) > 0) {
-      if (await probeMediaReady(item.id, item.isAudio)) return { ready: true, saved };
-    }
-    await sleep(400);
-  }
-  return { ready: false, saved };
-}
-
 async function stopRecording() {
+  const recordingId = state.recordingId;
+  if (!recordingId || state.pendingStop) return;
+  state.pendingStop = recordingId;
+  state.lastSaved = null;
   showProcessingOverlay();
   try {
-    await api("/session/stop", { method: "POST" });
-    const outcome = await waitForFinishedRecording();
-    if (outcome.ready) {
-      showSavedOverlay(outcome.saved);
-      return;
-    }
-    hideSessionOverlay();
-    toast(t(outcome.missing ? "lib.deleted" : "lib.not.ready"));
+    // A short stop can finish in this response. Other results arrive through SSE or its polling fallback.
+    const session = await api("/session/stop", { method: "POST", body: JSON.stringify({ recordingId }) });
+    if (state.pendingStop === recordingId) showStopResult(session);
   } catch (err) {
+    if (state.pendingStop !== recordingId) return;
     hideSessionOverlay();
+    await refreshSession();
     toast(err.message);
   }
 }
@@ -1067,7 +1281,8 @@ function cancelCountdown() {
 }
 
 function startCountdown() {
-  if (!readyTarget()) {
+  if (state.access === "View") return;
+  if (state.access === "Manage" && !readyTarget()) {
     $("recordError").hidden = false;
     $("recordError").textContent = state.mode === "region" ? t("rec.need.region") : t("rec.need.target");
     return;
@@ -1085,7 +1300,7 @@ function startCountdown() {
     cancelCountdown();
     hideSessionOverlay();
     try {
-      await putTarget();
+      if (state.access === "Manage") await putTarget();
       await api("/session/start", { method: "POST" });
       await refreshSession();
     } catch (err) {
@@ -1171,25 +1386,6 @@ function formatDuration(value) {
   return String(mm).padStart(2, "0") + ":" + String(ss).padStart(2, "0");
 }
 
-function probeMediaReady(id, isAudio) {
-  return new Promise((resolve) => {
-    const el = document.createElement(isAudio ? "audio" : "video");
-    let settled = false;
-    const done = (value) => {
-      if (settled) return;
-      settled = true;
-      el.removeAttribute("src");
-      el.load();
-      resolve(value);
-    };
-    el.preload = "metadata";
-    el.onloadedmetadata = () => done(true);
-    el.onerror = () => done(false);
-    window.setTimeout(() => done(false), 4000);
-    el.src = "/media/" + encodeURIComponent(id);
-  });
-}
-
 function probeMediaDuration(id, isAudio) {
   return new Promise((resolve) => {
     const el = document.createElement(isAudio ? "audio" : "video");
@@ -1212,14 +1408,15 @@ function probeMediaDuration(id, isAudio) {
 async function fillActualDurations() {
   const gen = (state.durationProbe = (state.durationProbe || 0) + 1);
   const rows = [...$("libraryRows").querySelectorAll(".row")];
+  const byId = new Map(state.items.map((item) => [item.id, item]));
   const workers = Math.min(3, rows.length);
   let index = 0;
   await Promise.all(Array.from({ length: workers }, async () => {
     while (index < rows.length && gen === state.durationProbe) {
       const row = rows[index++];
-      const item = state.items.find((entry) => entry.id === row.dataset.id);
-      if (!item || item.missing) continue;
-      const seconds = await probeMediaDuration(row.dataset.id, item?.isAudio);
+      const item = byId.get(row.dataset.id);
+      if (!item || item.missing || parseDurationSeconds(item.duration) > 0) continue;
+      const seconds = await probeMediaDuration(item.id, item.isAudio);
       if (gen !== state.durationProbe || seconds == null) continue;
       const cell = row.querySelector("[data-duration]");
       if (cell) cell.textContent = formatDuration(seconds);
@@ -1304,11 +1501,52 @@ function updateLibraryCommands() {
   $("libRename").disabled = !usable;
   $("libDelete").disabled = count === 0;
   $("libRepair").disabled = !usable;
-  $("libRefresh").disabled = state.items.length === 0;
 }
 
-async function loadLibrary() {
-  state.items = (await api("/library")) || [];
+let librarySearchTimer;
+let libraryRequest;
+async function loadLibrary(page = state.libraryPage, refresh = true) {
+  if (state.page !== "library") return;
+  clearTimeout(librarySearchTimer);
+  libraryRequest?.abort();
+  libraryRequest = new AbortController();
+  const { signal } = libraryRequest;
+  const id = state.previewId;
+  try {
+    if (id) {
+      const item = await api("/library/" + encodeURIComponent(id), { signal });
+      if (signal.aborted) return;
+      if (item.missing) throw new Error(t("lib.deleted"));
+      state.items = [item];
+      openPreview(item);
+      return;
+    }
+    $("libraryViewer").hidden = true;
+    $("libraryListPane").hidden = false;
+    const search = $("libSearch").value.trim();
+    const since = $("libSince").value;
+    const sort = $("libSort").value;
+    const filtered = Boolean(search || since);
+    $("libReset").disabled = !filtered && sort === "newest";
+    const query = new URLSearchParams({ page, pageSize: 40, search, since, sort, refresh });
+    const data = await api("/library?" + query, { signal });
+    if (signal.aborted) return;
+    state.libraryPage = data.page;
+    state.items = data.items;
+    const begin = (data.page - 1) * data.pageSize;
+    $("libPrev").disabled = data.page <= 1;
+    $("libNext").disabled = begin + data.items.length >= data.total;
+    $("libRange").textContent = tf("lib.range", begin + 1, begin + data.items.length, data.total);
+    $("libraryPager").hidden = data.total <= data.pageSize;
+    renderLibrary(filtered);
+  } catch (err) {
+    if (signal.aborted) return;
+    toast(err.message);
+    if (id) setPage("library");
+  }
+}
+
+function renderLibrary(filtered) {
   const known = new Set(state.items.map((item) => item.id));
   state.selectedIds = (state.selectedIds || []).filter((id) => known.has(id));
   if (!state.selectedIds.includes(state.selectedId)) {
@@ -1318,9 +1556,11 @@ async function loadLibrary() {
     state.selectAnchor = state.selectedId;
   }
   const empty = state.items.length === 0;
-  $("libraryEmpty").hidden = !empty;
+  $("libraryEmpty").hidden = !empty || filtered;
+  $("libNoMatches").hidden = !empty || !filtered;
   $("libraryTable").hidden = empty;
   const rows = $("libraryRows");
+  rows.scrollTop = 0;
   rows.innerHTML = "";
   state.items.forEach((item) => {
     const on = state.selectedIds.includes(item.id);
@@ -1331,7 +1571,7 @@ async function loadLibrary() {
     btn.setAttribute("role", "option");
     btn.setAttribute("aria-selected", on ? "true" : "false");
     btn.innerHTML = `<span class="check" aria-hidden="true"></span>
-      <div class="poster"><span class="icon poster-fall" aria-hidden="true">&#xE8B2;</span>${item.isAudio || item.missing || !item.id ? "" : `<img src="/poster/${encodeURIComponent(item.id)}" alt="" onerror="this.remove()">`}</div>
+      <div class="poster"><span class="icon poster-fall" aria-hidden="true">&#xE8B2;</span>${item.isAudio || item.missing || !item.id ? "" : `<img loading="lazy" decoding="async" src="/poster/${encodeURIComponent(item.id)}" alt="" onerror="this.remove()">`}</div>
       <strong class="name">${escapeHtml(item.name || item.id)}</strong>
       <span class="muted meta">${item.missing ? "" : escapeHtml(formatSize(item.length))}</span>
       <span class="muted meta" data-duration>${item.missing ? escapeHtml(t("lib.deleted")) : formatDuration(item.duration)}</span>
@@ -1355,33 +1595,14 @@ async function loadLibrary() {
   });
   updateLibraryCommands();
   fillActualDurations();
-  if (state.previewId) openPreview(state.previewId);
-  else {
-    $("libraryViewer").hidden = true;
-    $("libraryListPane").hidden = false;
-    if ($("shell")) $("shell").classList.remove("preview");
-  }
 }
 
-function findLibraryItem(id) {
-  const stem = fileStem(id);
-  return (state.items || []).find((item) => item.id === id || item.name === id || item.name === stem) || null;
-}
-
-function openPreview(id) {
-  const item = findLibraryItem(id);
-  if (!item || item.missing) {
-    $("libraryViewer").hidden = true;
-    $("libraryListPane").hidden = false;
-    if ($("shell")) $("shell").classList.remove("preview");
-    if (item?.missing) toast(t("lib.deleted"));
-    return;
-  }
-  setLibrarySelection(state.selectedIds.includes(item.id) ? state.selectedIds : [item.id], item.id);
+function openPreview(item) {
+  setLibrarySelection([item.id], item.id);
   $("libraryListPane").hidden = true;
   $("libraryViewer").hidden = false;
   if ($("shell")) $("shell").classList.add("preview");
-  $("previewTitle").textContent = item.name || id;
+  $("previewTitle").textContent = item.name || item.id;
   const src = "/media/" + encodeURIComponent(item.id);
   $("previewPlayer").innerHTML = item.isAudio
     ? `<audio id="previewMedia" controls src="${src}"></audio>`
@@ -1464,28 +1685,157 @@ async function deleteSelected() {
   const items = selectedItems();
   if (items.length === 0) return;
   const content = items.length === 1 ? tf("lib.delete.one", items[0].name) : tf("lib.delete.many", items.length);
+  const explanation = items.every(item => item.missing) ? "lib.missing.remove" :
+    items.some(item => item.missing) ? "lib.recycle.mixed" : "lib.recycle";
   const choice = await showDialog({
     title: t("lib.delete.title"),
-    bodyHtml: `<p>${escapeHtml(content)}</p>`,
+    bodyHtml: `<p>${escapeHtml(content)}</p><p class="muted">${t(explanation)}</p>`,
     primary: t("lib.delete"),
     close: t("common.cancel")
   });
   if (choice.result !== "primary") return;
-  for (const item of items) {
-    await api("/library/" + encodeURIComponent(item.id) + "?confirm=true", { method: "DELETE" });
+  try {
+    for (const item of items) {
+      await api("/library/" + encodeURIComponent(item.id) + "?confirm=true", { method: "DELETE" });
+    }
+    setLibrarySelection([], null);
+  } catch (err) {
+    toast(err.message);
   }
-  setLibrarySelection([], null);
   await loadLibrary();
 }
 
-async function waitJob(id) {
-  for (let i = 0; i < 80; i += 1) {
-    const job = await api("/jobs/" + id);
-    if (job.status === "done") return job;
-    if (job.status === "error") throw new Error(job.error || t("job.fail"));
-    await new Promise((r) => setTimeout(r, 250));
+let operationRequest = 0;
+async function loadOperations(section = state.operations) {
+  if (state.page !== "operations" || state.access !== "Manage") return;
+  const request = ++operationRequest;
+  const list = $("operationRows");
+  if (state.operations !== section) list.replaceChildren();
+  state.operations = section;
+  $("jobsTab").setAttribute("aria-pressed", String(section === "jobs"));
+  $("activityTab").setAttribute("aria-pressed", String(section === "activity"));
+  try {
+    const entries = await api("/" + section);
+    if (request !== operationRequest || state.page !== "operations") return;
+    if (!entries.length) {
+      list.textContent = t("operations.empty");
+      return;
+    }
+    if (section === "activity") {
+      list.replaceChildren(...entries.map(entry => {
+        const row = document.createElement("div");
+        row.className = "job" + (entry.status >= 400 ? " failed" : "");
+        row.innerHTML = '<strong class="name"></strong><span class="muted"></span>';
+        row.firstChild.textContent = entry.action + " · HTTP " + entry.status;
+        row.lastChild.textContent = new Date(entry.at).toLocaleString(uiLang()) + " · " + entry.client;
+        return row;
+      }));
+      return;
+    }
+    const keys = { repair: "lib.repair", compress: "lib.compress", trim: "lib.trim",
+      merge: "operations.merge", subtitle: "operations.subtitle", music: "operations.music" };
+    const labels = { running: "rec.processing", queued: "job.queued", done: "operations.done",
+      cancelled: "job.cancelled", error: "job.fail" };
+    const fingerprint = JSON.stringify(entries);
+    if (list._jobs === fingerprint && list.firstChild?.dataset?.job) return;
+    list._jobs = fingerprint;
+    const previous = new Map(Array.from(list.children, el => [el.dataset.job, el]));
+    const rows = entries.map(job => {
+      const row = previous.get(job.id) || document.createElement("div");
+      if (!row.dataset.job) {
+        row.dataset.job = job.id;
+        row.innerHTML = '<strong class="name"></strong><span class="muted"></span><progress max="1"></progress><button type="button"></button>';
+      }
+      row.className = "job" + (job.status === "error" ? " failed" : "");
+      row.querySelector("strong").textContent = (keys[job.kind] ? t(keys[job.kind]) : job.kind) + " · " + job.fileName;
+      const action = row.querySelector("button");
+      const active = ["queued", "running"].includes(job.status);
+      action.hidden = !active && !job.canRetry;
+      action.textContent = t(active ? "common.cancel" : "job.retry");
+      if (action.dataset.status !== job.status) action.disabled = false;
+      action.dataset.status = job.status;
+      action.onclick = async () => {
+        action.disabled = true;
+        try {
+          const url = "/jobs/" + encodeURIComponent(job.id);
+          if (active) await api(url, { method: "DELETE" });
+          else {
+            await api(url + "/retry", { method: "POST" });
+            toast(t("job.retried"));
+          }
+          await loadOperations();
+        } catch (err) {
+          action.disabled = false;
+          toast(err.message);
+        }
+      };
+      const parts = [t(active && action.disabled ? "job.cancelling" : labels[job.status])];
+      const bar = row.querySelector("progress");
+      bar.hidden = job.status !== "running";
+      if (!bar.hidden && Number.isFinite(job.progress)) {
+        bar.value = job.progress;
+        parts.push(Math.floor(job.progress * 100) + "%");
+        if (job.remainingSeconds > 0) parts.push(tf("job.remaining", formatDuration(Math.ceil(job.remainingSeconds))));
+      }
+      bar.setAttribute("aria-label", job.fileName);
+      row.querySelector("span").textContent = parts.join(" · ");
+      return row;
+    });
+    if (rows.length !== list.children.length || rows.some((row, i) => row !== list.children[i])) {
+      list.replaceChildren(...rows);
+    }
+  } catch (err) {
+    if (request === operationRequest) toast(err.message);
   }
-  throw new Error(t("job.timeout"));
+}
+
+async function waitJob(id, kind, name) {
+  const path = "/jobs/" + encodeURIComponent(id);
+  const row = document.createElement("div");
+  row.className = "job";
+  row.innerHTML = '<strong class="name"></strong><span class="muted"></span><progress max="1"></progress><button type="button" data-i18n="common.cancel"></button>';
+  const label = row.querySelector("strong");
+  const detail = row.querySelector("span");
+  const bar = row.querySelector("progress");
+  const cancel = row.querySelector("button");
+  const action = { repair: "lib.repair", compress: "lib.compress", trim: "lib.trim" }[kind];
+  label.textContent = t(action) + " · " + name;
+  bar.setAttribute("aria-label", label.textContent);
+  cancel.textContent = t("common.cancel");
+  cancel.onclick = async () => {
+    cancel.disabled = true;
+    detail.textContent = t("job.cancelling");
+    try {
+      // A running conversion may still be cleaning up. Keep polling until it finishes.
+      await api(path, { method: "DELETE" });
+    } catch (err) {
+      cancel.disabled = false;
+      toast(err.message);
+    }
+  };
+  $("libraryJobs").append(row);
+  try {
+    for (;;) {
+      const job = await api(path);
+      if (job.status === "done" || job.status === "cancelled") return job;
+      if (job.status !== "running" && job.status !== "queued") throw new Error(job.error || t("job.fail"));
+      const queued = job.status === "queued";
+      const parts = [t(queued ? "job.queued" : "rec.processing")];
+      if (!queued && Number.isFinite(job.progress)) {
+        bar.value = job.progress;
+        parts.push(Math.floor(job.progress * 100) + "%");
+      } else {
+        bar.removeAttribute("value");
+      }
+      if (!queued && job.remainingSeconds > 0) {
+        parts.push(tf("job.remaining", formatDuration(Math.ceil(job.remainingSeconds))));
+      }
+      detail.textContent = cancel.disabled ? t("job.cancelling") : parts.join(" · ");
+      await sleep(document.hidden ? 5000 : queued ? 2000 : 1000);
+    }
+  } finally {
+    row.remove();
+  }
 }
 
 async function runJob(kind) {
@@ -1518,10 +1868,14 @@ async function runJob(kind) {
   }
   try {
     toast(kind === "repair" ? t("lib.repairing") : kind === "compress" ? t("lib.compressing") : t("lib.trimming"));
-    const data = await api("/library/" + encodeURIComponent(state.selectedId) + "/" + kind, { method: "POST", body });
-    await waitJob(data.jobId);
+    const data = await api("/library/" + encodeURIComponent(current.id) + "/" + kind, { method: "POST", body });
+    const job = await waitJob(data.jobId, kind, current.name || current.id);
+    if (job.status === "cancelled") {
+      toast(t("job.cancelled"));
+      return;
+    }
     toast(kind === "repair" ? t("lib.repaired") : kind === "compress" ? t("lib.compress.exported") : t("lib.trim.exported"));
-    await loadLibrary();
+    if (state.page === "library" && !state.previewId) await loadLibrary();
   } catch (err) {
     toast(err.message);
   }
@@ -1700,16 +2054,18 @@ function renderSettings() {
   $("sSilent").checked = !!s.silentMode;
   placeOverlayBoxes();
   requestAnimationFrame(placeOverlayBoxes);
-  $("settingsHost").onchange = () => {
+  $("settingsHost").onchange = (event) => {
+    if (event.target.id === "sHk") return saveHotkey(event.target, "enabled", event.target.checked);
     placeOverlayBoxes();
     clearTimeout(state.settingsTimer);
     saveSettingsFromForm().catch((err) => toast(err.message));
   };
-  $("settingsHost").oninput = () => {
+  $("settingsHost").oninput = (event) => {
+    if (event.target.id === "sHk") return;
     placeOverlayBoxes();
     queueSettingsSave();
   };
-  $("sReset").onclick = resetSettings;
+  $("sReset").onclick = () => resetSettings().catch(err => toast(err.message));
   bindHotkey($("sHkStart"), "start");
   bindHotkey($("sHkPause"), "pause");
   bindHotkey($("sHkStop"), "stop");
@@ -1797,17 +2153,32 @@ function bindOverlayDrag() {
   };
 }
 
+async function saveHotkey(input, which, value) {
+  const field = which === "enabled" ? "checked" : "value";
+  const edit = Symbol();
+  input.pendingEdit = edit;
+  input[field] = value;
+  try {
+    await patch({ hotkeys: { [which]: value } });
+  } catch (err) {
+    if (input.pendingEdit === edit) input[field] = state.settings.hotkeys[which];
+    toast(err.message);
+  }
+}
+
 function bindHotkey(input, which) {
   input.onkeydown = async (ev) => {
     ev.preventDefault();
+    if (ev.repeat || ev.isComposing || !ev.key ||
+        ["Control", "Alt", "AltGraph", "Shift", "Meta", "Dead", "Unidentified"].includes(ev.key)) return;
     const parts = [];
     if (ev.ctrlKey) parts.push("Ctrl");
     if (ev.altKey) parts.push("Alt");
     if (ev.shiftKey) parts.push("Shift");
-    if (ev.key && !["Control", "Alt", "Shift", "Meta"].includes(ev.key)) parts.push(ev.key.length === 1 ? ev.key.toUpperCase() : ev.key);
-    if (parts.length < 2) return;
-    input.value = parts.join("+");
-    await saveSettingsFromForm();
+    if (ev.metaKey) parts.push("Win");
+    if (!parts.length) return;
+    parts.push(ev.key.length === 1 ? ev.key.toUpperCase() : ev.key);
+    await saveHotkey(input, which, parts.join("+"));
   };
 }
 
@@ -1870,13 +2241,6 @@ async function saveSettingsFromForm() {
       cameraHeight: Number($("sCamH").value || 24) / 100,
       watermarks: buildWatermarks()
     },
-    hotkeys: {
-      enabled: $("sHk").checked,
-      start: $("sHkStart").value,
-      pause: $("sHkPause").value,
-      stop: $("sHkStop").value,
-      screenshot: $("sHkShot").value
-    },
     automation: {
       startAtLogon: false,
       segmentEnabled: $("sSeg").checked,
@@ -1889,6 +2253,8 @@ async function saveSettingsFromForm() {
 
 async function resetSettings() {
   if (!confirm(t("settings.reset.confirm"))) return;
+  clearTimeout(state.settingsTimer);
+  await settingsWrite;
   await api("/settings/reset", { method: "POST" });
   await loadSettings();
   renderSettings();
@@ -2500,7 +2866,91 @@ async function copyShot() {
   }
 }
 
+function subscribeToSession() {
+  const stream = window.EventSource ? new EventSource("/api/v1/events") : null;
+  if (stream) {
+    stream.addEventListener("session", event => {
+      const response = JSON.parse(event.data);
+      if (response.ok && state.page === "record") renderSession(response.data);
+    });
+    stream.addEventListener("access", () => {
+      stream.close();
+      state.access = "View";
+      location.reload();
+    });
+  }
+  // Browsers without EventSource and temporary disconnects retain the polling fallback.
+  state.poll = setInterval(async () => {
+    if (document.hidden) return;
+    if (state.page === "operations") loadOperations();
+    if (stream?.readyState === 1) return;
+    try {
+      const probe = await api("");
+      if (probe.access !== state.access || !!probe.preview !== screenEnabled) location.reload();
+      else if (state.page === "record") await refreshSession();
+    } catch (err) { $("status").textContent = err.message; }
+  }, 2000);
+}
+
+let screenRequest, screenUrl, screenTimer, screenEnabled = false;
+
+function stopScreen() {
+  clearTimeout(screenTimer);
+  screenRequest?.abort();
+  screenRequest = null;
+  if (screenUrl) URL.revokeObjectURL(screenUrl);
+  screenUrl = null;
+  $("screenFrame").hidden = true;
+  $("screenFrame").removeAttribute("src");
+  $("screenToggle").textContent = t("screen.open");
+  $("screenToggle").setAttribute("aria-expanded", "false");
+  $("screenError").hidden = true;
+}
+
+function toggleScreen() {
+  if (screenRequest) return stopScreen();
+  if (!screenEnabled || state.access !== "Manage" || document.hidden) return;
+  const controller = screenRequest = new AbortController();
+  $("screenToggle").setAttribute("aria-expanded", "true");
+  $("screenToggle").textContent = t("screen.close");
+  $("screenError").hidden = true;
+  async function next() {
+    try {
+      const res = await fetch("/api/v1/preview", { signal: controller.signal, cache: "no-store" });
+      if (controller.signal.aborted) return;
+      if (res.status === 429) { screenTimer = setTimeout(next, 750); return; }
+      if (res.status === 401 || res.status === 403) { stopScreen(); location.reload(); return; }
+      if (!res.ok) throw Error();
+      const blob = await res.blob();
+      if (controller.signal.aborted) return;
+      if (screenUrl) URL.revokeObjectURL(screenUrl);
+      $("screenFrame").src = screenUrl = URL.createObjectURL(blob);
+      $("screenFrame").hidden = false;
+      screenTimer = setTimeout(next, 550);
+    } catch {
+      if (controller.signal.aborted) return;
+      stopScreen();
+      $("screenError").textContent = t("screen.failed");
+      $("screenError").hidden = false;
+    }
+  }
+  next();
+}
+
 async function boot() {
+  const probe = await api("");
+  state.access = probe.access;
+  document.documentElement.dataset.access = state.access;
+  state.settings = probe;
+  screenEnabled = !!probe.preview && state.access === "Manage";
+  $("screenPreview").hidden = !screenEnabled;
+  $("screenToggle").onclick = toggleScreen;
+  $("screenFrame").alt = t("screen.open");
+  stopScreen();
+  if (state.access !== "Manage") $("accessLabel").textContent = t("access." + state.access);
+  $("jobsTab").onclick = () => loadOperations("jobs");
+  $("activityTab").onclick = () => loadOperations("activity");
+  $("refreshOperations").onclick = () => loadOperations();
   document.querySelectorAll("[data-go]").forEach((btn) => btn.onclick = () => setPage(btn.dataset.go));
   document.querySelectorAll(".mode[data-mode]").forEach((btn) => btn.onclick = () => selectMode(btn.dataset.mode));
   $("shotBtn").onclick = () => openShot();
@@ -2547,11 +2997,12 @@ async function boot() {
   $("countCancel").onclick = cancelCountdown;
   $("pauseBtn").onclick = () => api("/session/pause", { method: "POST" }).then(refreshSession).catch((e) => toast(e.message));
   $("stopBtn").onclick = stopRecording;
+  $("processingClose").onclick = hideSessionOverlay;
   $("savedClose").onclick = hideSessionOverlay;
   $("savedPreview").onclick = () => {
-    const name = state.lastSaved?.name;
+    const id = state.lastSaved?.id;
     hideSessionOverlay();
-    if (name) setPage("library", name);
+    if (id) setPage("library", id);
   };
   $("backBtn").onclick = () => state.previewId ? setPage("library") : setPage("record");
   $("emptyRecord").onclick = () => setPage("record");
@@ -2566,6 +3017,18 @@ async function boot() {
   $("libDelete").onclick = deleteSelected;
   $("libRepair").onclick = () => { setMoreOpen(false); runJob("repair"); };
   $("libRefresh").onclick = () => { setMoreOpen(false); loadLibrary(); };
+  $("libSearch").oninput = () => {
+    clearTimeout(librarySearchTimer);
+    librarySearchTimer = setTimeout(() => loadLibrary(1, false), 250);
+  };
+  $("libSort").onchange = $("libSince").onchange = () => loadLibrary(1, false);
+  $("libReset").onclick = () => {
+    $("libSearch").value = $("libSince").value = "";
+    $("libSort").value = "newest";
+    loadLibrary(1, false);
+  };
+  $("libPrev").onclick = () => loadLibrary(state.libraryPage - 1, false);
+  $("libNext").onclick = () => loadLibrary(state.libraryPage + 1, false);
   $("libMore").onclick = (ev) => {
     ev.stopPropagation();
     setMoreOpen($("libMoreMenu").hidden);
@@ -2578,8 +3041,9 @@ async function boot() {
   $("previewTrim").onclick = () => runJob("trim");
   $("previewCompress").onclick = () => runJob("compress");
   document.addEventListener("keydown", (ev) => {
-    if (state.page !== "library" || state.previewId) return;
-    if (ev.key === "F2") {
+    if (state.page !== "library" || state.previewId || !$("dialog").hidden ||
+        ev.target.closest("input,textarea,select,[contenteditable]")) return;
+    if (ev.key === "F2" && state.access === "Manage") {
       ev.preventDefault();
       renameSelected();
       return;
@@ -2592,16 +3056,22 @@ async function boot() {
   });
   window.addEventListener("hashchange", showPage);
   window.addEventListener("pagehide", () => {
-    if (state.page === "settings") saveSettingsFromForm();
+    stopScreen();
+    if (state.page === "settings" && state.access === "Manage") saveSettingsFromForm();
   });
-  await loadSettings();
-  await loadTargets();
-  const audioOnly = !!state.settings?.audio?.audioOnly;
-  const last = Number(state.settings?.lastMode);
-  selectMode(audioOnly ? "audio" : last === 1 ? "region" : last === 2 ? "window" : "fullscreen");
+  if (state.access === "Manage") {
+    await loadSettings();
+    await loadTargets();
+    const audioOnly = !!state.settings?.audio?.audioOnly;
+    const last = Number(state.settings?.lastMode);
+    selectMode(audioOnly ? "audio" : last === 1 ? "region" : last === 2 ? "window" : "fullscreen");
+  } else {
+    applyTheme();
+  }
   showPage();
-  state.poll = setInterval(() => { if (state.page === "record" && !document.hidden) refreshSession(); }, 1000);
+  subscribeToSession();
   document.addEventListener("visibilitychange", () => {
+    if (document.hidden) stopScreen();
     if (!document.hidden && state.page === "record") refreshSession();
   });
 }

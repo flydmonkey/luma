@@ -1,6 +1,8 @@
 #Requires -Version 5.1
 param(
-    [string]$Configuration = "Release"
+    [ValidateSet("Debug", "Release", "RelWithDebInfo", "MinSizeRel")]
+    [string]$Configuration = "Release",
+    [switch]$RunTests
 )
 
 $ErrorActionPreference = "Stop"
@@ -88,9 +90,13 @@ $cmakeScript = Join-Path $buildDir "configure-build.cmd"
     '@echo off',
     ('call "{0}"' -f $vcvars),
     ('cd /d "{0}"' -f $buildDir),
-    ('cmake -G "Ninja" -DCMAKE_BUILD_TYPE={0} "{1}"' -f $Configuration, $hostDir),
+    ('cmake -G "Ninja" -DCMAKE_BUILD_TYPE={0} -DLUMA_BUILD_TESTS={1} "{2}"' -f $Configuration, $RunTests.IsPresent, $hostDir),
     'if errorlevel 1 exit /b 1',
     ('cmake --build . --config {0}' -f $Configuration)
+    if ($RunTests) {
+        'if errorlevel 1 exit /b 1'
+        'ctest --output-on-failure --no-tests=error'
+    }
 ) | Set-Content -Path $cmakeScript -Encoding ASCII
 cmd /c $cmakeScript
 if ($LASTEXITCODE -ne 0) { throw "Failed to build Luma.ObsHost." }

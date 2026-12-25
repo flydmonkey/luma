@@ -3,13 +3,14 @@
   "info": {
     "title": "Luma",
     "version": "1.0.0",
-    "description": "Local LAN control API. Every JSON body is { ok, data, error }. Factory host is http://127.0.0.1:12345. Choose a target with PUT /api/v1/target, then POST /session/start. Game capture is closed. Settings cannot change the listen port. Library compress, trim, and repair are jobs."
+    "description": "Local LAN control API. JSON responses use { ok, data, error }. Check GET /api/v1 for the desktop-selected access level. View can inspect session status and play saved media. Control can also start, pause and stop the desktop selection. Manage includes target selection, screenshots, settings, library edits, jobs and activity. Restricted operations return HTTP 403."
   },
   "servers": [
     { "url": "/", "description": "This LAN host" },
     { "url": "http://127.0.0.1:12345", "description": "Factory loopback" }
   ],
   "security": [
+    { "browser": [] },
     { "accessKey": [] },
     { "bearer": [] },
     {}
@@ -25,11 +26,12 @@
   ],
   "components": {
     "securitySchemes": {
+      "browser": { "type": "apiKey", "in": "cookie", "name": "luma_lan", "description": "When device approval is enabled, only a locally approved browser session is accepted. Key-only API calls cannot bypass approval." },
       "accessKey": {
         "type": "apiKey",
         "in": "header",
         "name": "X-Record-Key",
-        "description": "Required on /api/v1, /media, and /poster when an access key is stored. The HTML shell, OpenAPI, and /skill are served without it."
+        "description": "With a configured key, send this header or use a browser cookie. Approval mode requires an approved cookie and disables key headers."
       },
       "bearer": {
         "type": "http",
@@ -93,10 +95,14 @@
       },
       "Probe": {
         "type": "object",
-        "required": ["name", "control"],
+        "required": ["name", "control", "access"],
         "properties": {
           "name": { "type": "string", "example": "luma" },
-          "control": { "type": "boolean", "example": true }
+          "control": { "type": "boolean", "example": true },
+          "preview": { "type": "boolean", "description": "Live primary display preview is available to this session." },
+          "access": { "$ref": "#/components/schemas/LanAccess" },
+          "theme": { "type": "string", "enum": ["Light", "Dark"] },
+          "resolvedLanguage": { "type": "string", "example": "en" }
         }
       },
       "SessionSnapshot": {
@@ -109,8 +115,20 @@
             "description": "Countdown is reported as recording."
           },
           "elapsed": { "type": "string", "example": "00:00:00", "description": "hh:mm:ss" },
+          "recordingId": { "type": "string", "nullable": true, "description": "Opaque recording identity. Stays the same across segment rotations." },
+          "saveState": {
+            "type": "string", "nullable": true, "enum": ["verified", "unverified", "movFallback", "failed", null],
+            "description": "Null until the recording finishes. Check lastSaved.verified independently for movFallback."
+          },
           "lastSaved": { "$ref": "#/components/schemas/LastSaved" },
           "encoderName": { "type": "string" },
+          "usedHardware": { "type": "boolean", "description": "True when the video encoder uses hardware." },
+          "effectiveFps": { "type": "number", "format": "double", "minimum": 0 },
+          "skippedFrames": { "type": "integer", "format": "int64", "minimum": 0 },
+          "sizeBytes": { "type": "integer", "format": "int64", "minimum": 0, "description": "Bytes written to the current output file." },
+          "blackScreen": { "type": "boolean", "description": "The captured image appears persistently black." },
+          "sustainedFrameDrops": { "type": "boolean", "description": "Sustained frame loss was detected." },
+          "audioSilent": { "type": "boolean", "description": "No signal was detected on the selected audio channels." },
           "actualWidth": { "type": "integer" },
           "actualHeight": { "type": "integer" },
           "stopForced": { "type": "boolean" }
@@ -119,14 +137,19 @@
       "LastSaved": {
         "type": "object",
         "nullable": true,
+        "description": "The actual output of this recording. Null before completion and after a failed stop.",
+        "required": ["id", "name", "verified"],
         "properties": {
+          "id": { "type": "string", "description": "Library id for direct preview." },
           "name": { "type": "string", "description": "File name, not a full path." },
+          "verified": { "type": "boolean", "description": "Whether all segments passed verification." },
           "warning": { "type": "string", "nullable": true }
         }
       },
       "TargetSummary": {
         "type": "object",
-        "required": ["mode", "monitorIndex"],
+        "required": ["mode"],
+        "description": "View and Control receive the capture mode only.",
         "properties": {
           "mode": { "type": "string", "enum": ["fullscreen", "region", "window", "audio"] },
           "monitorIndex": { "type": "integer" },
@@ -253,6 +276,7 @@
       },
       "Hotkeys": {
         "type": "object",
+        "description": "Settings updates merge only the supplied shortcut fields. Omitted bindings and enabled retain their previous values.",
         "properties": {
           "enabled": { "type": "boolean" },
           "start": { "type": "string" },
@@ -261,12 +285,18 @@
           "screenshot": { "type": "string" }
         }
       },
+      "LanAccess": {
+        "type": "string",
+        "enum": ["View", "Control", "Manage"],
+        "description": "Selected on the desktop for all clients. Manage is the compatibility default."
+      },
       "LanSettings": {
         "type": "object",
         "readOnly": true,
         "properties": {
           "enabled": { "type": "boolean" },
           "port": { "type": "integer", "example": 12345 },
+          "access": { "$ref": "#/components/schemas/LanAccess" },
           "accessKey": { "type": "string", "description": "Empty, or *** when a key is stored." }
         }
       },
@@ -318,6 +348,16 @@
           }
         }
       },
+      "LibraryPage": {
+        "type": "object",
+        "required": ["items", "total", "page", "pageSize"],
+        "properties": {
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/LibraryItem" } },
+          "total": { "type": "integer", "description": "Count after filtering, before pagination." },
+          "page": { "type": "integer", "minimum": 1, "description": "Clamped to the last available page." },
+          "pageSize": { "type": "integer", "minimum": 1, "maximum": 100 }
+        }
+      },
       "RenameBody": {
         "type": "object",
         "required": ["name"],
@@ -352,9 +392,35 @@
         "properties": {
           "id": { "type": "string" },
           "kind": { "type": "string" },
-          "status": { "type": "string", "enum": ["running", "done", "error"] },
+          "status": { "type": "string", "enum": ["queued", "running", "done", "error", "cancelled"] },
+          "progress": { "type": "number", "format": "double", "minimum": 0, "maximum": 1, "nullable": true },
+          "remainingSeconds": { "type": "number", "format": "double", "minimum": 0, "nullable": true },
+          "canRetry": { "type": "boolean", "description": "True for retryable LAN jobs in the current save folder." },
           "result": { "type": "string", "nullable": true },
           "error": { "type": "string", "nullable": true }
+        }
+      },
+      "JobSummary": {
+        "type": "object",
+        "required": ["id", "kind", "fileName", "status"],
+        "properties": {
+          "id": { "type": "string" },
+          "kind": { "type": "string" },
+          "fileName": { "type": "string" },
+          "canRetry": { "type": "boolean" },
+          "status": { "type": "string", "enum": ["queued", "running", "done", "error", "cancelled"] },
+          "progress": { "type": "number", "minimum": 0, "maximum": 1, "nullable": true },
+          "remainingSeconds": { "type": "number", "minimum": 0, "nullable": true }
+        }
+      },
+      "Activity": {
+        "type": "object",
+        "required": ["at", "client", "action", "status"],
+        "properties": {
+          "at": { "type": "string", "format": "date-time" },
+          "client": { "type": "string" },
+          "action": { "type": "string" },
+          "status": { "type": "integer" }
         }
       },
       "ScreenshotRect": {
@@ -416,12 +482,39 @@
           }
         }
       },
+      "Forbidden": {
+        "description": "The selected LAN access level does not allow this operation.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } }
+      },
       "NotFound": {
         "description": "Unknown route, missing media file, or missing job.",
         "content": {
           "application/json": {
             "schema": { "$ref": "#/components/schemas/ApiError" },
             "example": { "ok": false, "data": null, "error": "未找到这个接口。" }
+          }
+        }
+      },
+      "FileBusy": {
+        "description": "The file is being recorded or is reserved by a queued or running job.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } }
+      },
+      "QueueFull": {
+        "description": "The job queue is full. Wait for an active job to finish before retrying.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } }
+      },
+      "JobStatus": {
+        "description": "Current job status.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "properties": {
+                "ok": { "type": "boolean" },
+                "data": { "$ref": "#/components/schemas/Job" },
+                "error": { "nullable": true }
+              }
+            }
           }
         }
       },
@@ -497,6 +590,33 @@
         }
       }
     },
+    "/api/v1/preview": {
+      "get": {
+        "tags": ["Session"],
+        "summary": "Primary display preview",
+        "description": "Check the preview flag on GET /api/v1. Requires desktop opt-in, a configured key and Manage. At most two frames per second across clients.",
+        "responses": {
+          "200": { "description": "Single no-store JPEG", "content": { "image/jpeg": { "schema": { "type": "string", "format": "binary" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "description": "Preview disabled or not permitted" },
+          "429": { "description": "Capture busy or request too soon" },
+          "503": { "description": "Display unavailable" }
+        }
+      }
+    },
+    "/api/v1/events": {
+      "get": {
+        "tags": ["Session"],
+        "summary": "Live session events",
+        "description": "SSE event session carries the JSON response from GET /api/v1/session. An access event asks the browser to reconnect after an authorization change.",
+        "responses": {
+          "200": { "description": "Session stream", "content": { "text/event-stream": { "schema": { "type": "string" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "429": { "description": "All 16 stream slots are in use." },
+          "503": { "description": "Session is not ready." }
+        }
+      }
+    },
     "/api/v1/session": {
       "get": {
         "tags": ["Session"],
@@ -550,6 +670,7 @@
             }
           },
           "400": { "$ref": "#/components/responses/BadRequest" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
           "401": { "$ref": "#/components/responses/Unauthorized" }
         }
       }
@@ -575,6 +696,7 @@
               }
             }
           },
+          "403": { "$ref": "#/components/responses/Forbidden" },
           "401": { "$ref": "#/components/responses/Unauthorized" }
         }
       }
@@ -583,7 +705,12 @@
       "post": {
         "tags": ["Session"],
         "summary": "Stop and save",
-        "description": "Begins saving and returns the snapshot immediately. Poll GET /api/v1/session until state is idle. lastSaved.name is then the file name. Idle is a no-op.",
+        "description": "Optionally pass recordingId to reject an outdated stop. Check the response, then watch SSE or GET /session for the same recordingId and a non-null saveState. Open lastSaved.id directly when present. Idle is a no-op.",
+        "requestBody": {
+          "content": { "application/json": { "schema": {
+            "type": "object", "properties": { "recordingId": { "type": "string" } }
+          } } }
+        },
         "responses": {
           "200": {
             "description": "Snapshot taken as stop is requested.",
@@ -600,6 +727,8 @@
               }
             }
           },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
           "401": { "$ref": "#/components/responses/Unauthorized" }
         }
       }
@@ -626,6 +755,7 @@
               }
             }
           },
+          "403": { "$ref": "#/components/responses/Forbidden" },
           "401": { "$ref": "#/components/responses/Unauthorized" }
         }
       }
@@ -652,6 +782,7 @@
               }
             }
           },
+          "403": { "$ref": "#/components/responses/Forbidden" },
           "401": { "$ref": "#/components/responses/Unauthorized" }
         }
       }
@@ -684,6 +815,7 @@
             }
           },
           "400": { "$ref": "#/components/responses/BadRequest" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
           "401": { "$ref": "#/components/responses/Unauthorized" }
         }
       }
@@ -720,6 +852,7 @@
               }
             }
           },
+          "403": { "$ref": "#/components/responses/Forbidden" },
           "401": {
             "description": "Access key is stored and the client is not unlocked. No screen pixels are returned.",
             "content": {
@@ -760,6 +893,7 @@
             }
           },
           "400": { "$ref": "#/components/responses/BadRequest" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
           "401": { "$ref": "#/components/responses/Unauthorized" }
         }
       }
@@ -785,6 +919,7 @@
               }
             }
           },
+          "403": { "$ref": "#/components/responses/Forbidden" },
           "401": { "$ref": "#/components/responses/Unauthorized" }
         }
       },
@@ -815,6 +950,7 @@
             }
           },
           "400": { "$ref": "#/components/responses/BadRequest" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
           "401": { "$ref": "#/components/responses/Unauthorized" }
         }
       },
@@ -845,6 +981,7 @@
             }
           },
           "400": { "$ref": "#/components/responses/BadRequest" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
           "401": { "$ref": "#/components/responses/Unauthorized" }
         }
       }
@@ -870,6 +1007,8 @@
               }
             }
           },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
           "401": { "$ref": "#/components/responses/Unauthorized" }
         }
       }
@@ -878,7 +1017,15 @@
       "get": {
         "tags": ["Library"],
         "summary": "List recordings",
-        "description": "Lists recordings in the save folder. Properties are camelCase.",
+        "description": "Returns the original array unless page, pageSize, search, since or sort is supplied. These query parameters select the paged response.",
+        "parameters": [
+          { "name": "page", "in": "query", "schema": { "type": "integer", "minimum": 1, "default": 1 } },
+          { "name": "pageSize", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 40 } },
+          { "name": "search", "in": "query", "description": "Case-insensitive file name substring.", "schema": { "type": "string" } },
+          { "name": "since", "in": "query", "description": "Inclusive creation date in the host's local time.", "schema": { "type": "string", "format": "date" } },
+          { "name": "sort", "in": "query", "schema": { "type": "string", "enum": ["newest", "name", "largest"], "default": "newest" } },
+          { "name": "refresh", "in": "query", "description": "Bypass the five-second page cache.", "schema": { "type": "boolean", "default": false } }
+        ],
         "responses": {
           "200": {
             "description": "Library items inside data.",
@@ -888,18 +1035,39 @@
                   "type": "object",
                   "properties": {
                     "ok": { "type": "boolean" },
-                    "data": { "type": "array", "items": { "$ref": "#/components/schemas/LibraryItem" } },
+                    "data": { "oneOf": [
+                      { "type": "array", "items": { "$ref": "#/components/schemas/LibraryItem" } },
+                      { "$ref": "#/components/schemas/LibraryPage" }
+                    ] },
                     "error": { "nullable": true }
                   }
                 }
               }
             }
           },
+          "400": { "$ref": "#/components/responses/BadRequest" },
           "401": { "$ref": "#/components/responses/Unauthorized" }
         }
       }
     },
     "/api/v1/library/{id}": {
+      "get": {
+        "tags": ["Library"],
+        "summary": "Get one recording",
+        "description": "Look up the actual file using lastSaved.id independently of the current library filters.",
+        "parameters": [{ "$ref": "#/components/parameters/LibraryId" }],
+        "responses": {
+          "200": { "description": "One library entry.", "content": { "application/json": { "schema": {
+            "type": "object", "properties": {
+              "ok": { "type": "boolean" },
+              "data": { "$ref": "#/components/schemas/LibraryItem" },
+              "error": { "type": "string", "nullable": true }
+            }
+          } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      },
       "patch": {
         "tags": ["Library"],
         "summary": "Rename a recording",
@@ -928,13 +1096,15 @@
             }
           },
           "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" }
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "409": { "$ref": "#/components/responses/FileBusy" }
         }
       },
       "delete": {
         "tags": ["Library"],
         "summary": "Delete a recording",
-        "description": "Deletes the file and its poster when confirm=true. A missing id is 400, not 404.",
+        "description": "With confirm=true, move the file to the Windows Recycle Bin or forget a missing entry. A missing id is HTTP 400.",
         "parameters": [
           { "$ref": "#/components/parameters/LibraryId" },
           { "$ref": "#/components/parameters/ConfirmDelete" }
@@ -956,7 +1126,9 @@
             }
           },
           "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" }
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "409": { "$ref": "#/components/responses/FileBusy" }
         }
       }
     },
@@ -983,7 +1155,10 @@
             }
           },
           "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" }
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "409": { "$ref": "#/components/responses/FileBusy" },
+          "429": { "$ref": "#/components/responses/QueueFull" }
         }
       }
     },
@@ -1016,7 +1191,10 @@
             }
           },
           "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" }
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "409": { "$ref": "#/components/responses/FileBusy" },
+          "429": { "$ref": "#/components/responses/QueueFull" }
         }
       }
     },
@@ -1043,7 +1221,71 @@
             }
           },
           "400": { "$ref": "#/components/responses/BadRequest" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "409": { "$ref": "#/components/responses/FileBusy" },
+          "429": { "$ref": "#/components/responses/QueueFull" }
+        }
+      }
+    },
+    "/api/v1/jobs": {
+      "get": {
+        "tags": ["Library"],
+        "summary": "Jobs",
+        "description": "Manage only. Active jobs and up to 100 recent results. Cancel with DELETE /api/v1/jobs/{jobId}.",
+        "responses": {
+          "200": { "description": "Job summaries", "content": { "application/json": { "schema": {
+            "type": "object",
+            "properties": {
+              "ok": { "type": "boolean" },
+              "data": { "type": "array", "items": { "$ref": "#/components/schemas/JobSummary" } },
+              "error": { "type": "string", "nullable": true }
+            }
+          } } } },
+          "403": { "$ref": "#/components/responses/Forbidden" },
           "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
+    "/api/v1/activity": {
+      "get": {
+        "tags": ["Shell"],
+        "summary": "LAN activity",
+        "description": "Manage only. Up to 100 recent operations held in memory. Credentials, request bodies and file names are omitted.",
+        "responses": {
+          "200": { "description": "Activity records", "content": { "application/json": { "schema": {
+            "type": "object",
+            "properties": {
+              "ok": { "type": "boolean" },
+              "data": { "type": "array", "items": { "$ref": "#/components/schemas/Activity" } },
+              "error": { "type": "string", "nullable": true }
+            }
+          } } } },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
+    "/api/v1/jobs/{jobId}/retry": {
+      "post": {
+        "tags": ["Library"],
+        "summary": "Retry a failed or cancelled remote job",
+        "description": "Manage only. Reuse the original trim, compress or repair parameters for the same file in the current save folder. Returns a new jobId and keeps the previous history entry.",
+        "parameters": [{ "$ref": "#/components/parameters/JobId" }],
+        "responses": {
+          "200": { "description": "New job accepted.", "content": { "application/json": { "schema": {
+            "type": "object", "properties": {
+              "ok": { "type": "boolean" },
+              "data": { "$ref": "#/components/schemas/JobAccepted" },
+              "error": { "type": "string", "nullable": true }
+            }
+          } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/FileBusy" },
+          "429": { "$ref": "#/components/responses/QueueFull" }
         }
       }
     },
@@ -1051,25 +1293,24 @@
       "get": {
         "tags": ["Library"],
         "summary": "Job status",
-        "description": "status is running, done, or error. result is the output path when done.",
+        "description": "Poll while queued or running. The final status is done, error, or cancelled. result is the output path when done.",
         "parameters": [{ "$ref": "#/components/parameters/JobId" }],
         "responses": {
-          "200": {
-            "description": "Job.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "ok": { "type": "boolean" },
-                    "data": { "$ref": "#/components/schemas/Job" },
-                    "error": { "nullable": true }
-                  }
-                }
-              }
-            }
-          },
+          "200": { "$ref": "#/components/responses/JobStatus" },
           "404": { "$ref": "#/components/responses/NotFound" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      },
+      "delete": {
+        "tags": ["Library"],
+        "summary": "Cancel a job",
+        "description": "Request cancellation. If the response still reports running, keep polling GET until the job finishes. Completed jobs are unchanged.",
+        "parameters": [{ "$ref": "#/components/parameters/JobId" }],
+        "responses": {
+          "200": { "$ref": "#/components/responses/JobStatus" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
           "401": { "$ref": "#/components/responses/Unauthorized" }
         }
       }

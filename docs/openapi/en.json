@@ -1,16 +1,20 @@
 {
   "info": {
     "title": "Luma · API",
-    "description": "Local control API. JSON is { ok, data, error }. Select a target, then start. The listen port cannot be changed here."
+    "description": "The desktop sets access for all clients. View allows session status and saved media. Control adds start, pause and stop for the desktop selection. Manage adds targets, screenshots, settings, library edits, jobs and activity. A restricted operation returns 403."
   },
   "paths": {
     "/": { "get": { "summary": "LAN shell", "description": "Remote panel. A stored access key shows the unlock form first." } },
     "/unlock": { "post": { "summary": "Unlock", "description": "Form field access_key. Sets the luma_lan cookie." } },
-    "/api/v1": { "get": { "summary": "Probe", "description": "data is { name: luma, control: true }." } },
-    "/api/v1/session": { "get": { "summary": "Session and target", "description": "data.session.state is idle, recording, paused, or stopping." } },
+    "/api/v1": { "get": { "summary": "Probe", "description": "Returns name, access, control, theme and resolvedLanguage. control is false for View." } },
+    "/api/v1/session": { "get": { "summary": "Session and target", "description": "data.session.state is idle, recording, paused, or stopping. Includes hardware encoding (usedHardware), effectiveFps, skippedFrames, and the current file size (sizeBytes). Health flags include blackScreen, sustainedFrameDrops and audioSilent." } },
+    "/api/v1/preview": { "get": { "summary": "Primary display preview" } },
+    "/api/v1/events": { "get": { "summary": "Live status", "description": "SSE session events carry the GET /session JSON. Reconnect on an access event." } },
+    "/api/v1/jobs": { "get": { "summary": "Media jobs", "description": "Manage only. Active jobs and up to 100 recent results, including file names and progress." } },
+    "/api/v1/activity": { "get": { "summary": "Remote activity", "description": "Manage only. Last 100 operations held in memory. No access keys or request bodies." } },
     "/api/v1/session/start": { "post": { "summary": "Start", "description": "Starts the target from PUT /target. data is the session snapshot." } },
     "/api/v1/session/pause": { "post": { "summary": "Pause or resume", "description": "Toggles an active recording. Idle stays idle." } },
-    "/api/v1/session/stop": { "post": { "summary": "Stop", "description": "Starts saving and returns immediately. Poll GET /session until idle." } },
+    "/api/v1/session/stop": { "post": { "summary": "Stop", "description": "Send the optional recordingId to prevent stopping a newer recording. Check saveState on the matching SSE event or session. Use lastSaved.id and lastSaved.verified even after MOV fallback." } },
     "/api/v1/targets": { "get": { "summary": "Targets", "description": "Query kind. Items are { id, title, detail, preview }. Does not select one." } },
     "/api/v1/targets/{kind}": { "get": { "summary": "Targets by kind", "description": "displays, windows, games, cameras, microphones, or mics. games is empty." } },
     "/api/v1/target": { "put": { "summary": "Select target", "description": "fullscreen, region, window, or audio. Call this before start." } },
@@ -22,15 +26,20 @@
       "post": { "summary": "Update settings", "description": "Same as PATCH." }
     },
     "/api/v1/settings/reset": { "post": { "summary": "Reset settings", "description": "Factory settings. Keeps lan and saveFolder." } },
-    "/api/v1/library": { "get": { "summary": "Library", "description": "Items use id, name, length, duration, date, and isAudio." } },
+    "/api/v1/library": { "get": { "summary": "Library", "description": "With page, pageSize, search, since or sort, data is {items, total, page, pageSize}. Without these parameters data is an array." } },
     "/api/v1/library/{id}": {
+      "get": { "summary": "Get one recording", "description": "Open lastSaved.id directly, regardless of page or filters." },
       "patch": { "summary": "Rename", "description": "Body { name }." },
-      "delete": { "summary": "Delete", "description": "Deletes one file when confirm=true." }
+      "delete": { "summary": "Delete", "description": "With confirm=true, move the file to the Windows Recycle Bin or forget a missing entry." }
     },
     "/api/v1/library/{id}/compress": { "post": { "summary": "Compress", "description": "Returns { jobId }." } },
     "/api/v1/library/{id}/trim": { "post": { "summary": "Trim", "description": "Body startSeconds and endSeconds. Returns { jobId }." } },
     "/api/v1/library/{id}/repair": { "post": { "summary": "Repair", "description": "Returns { jobId }." } },
-    "/api/v1/jobs/{jobId}": { "get": { "summary": "Job", "description": "status is running, done, or error." } },
+    "/api/v1/jobs/{jobId}/retry": { "post": { "summary": "Retry a remote job", "description": "Manage can retry failed or cancelled LAN jobs when canRetry is true. Returns a new jobId." } },
+    "/api/v1/jobs/{jobId}": {
+      "get": { "summary": "Job", "description": "Poll while queued or running until done, error, or cancelled. progress ranges from 0 to 1. remainingSeconds estimates the time left. Both can be null." },
+      "delete": { "summary": "Cancel a job", "description": "If the job is still running, keep polling GET. Completed jobs stay unchanged." }
+    },
     "/media/{id}": { "get": { "summary": "Media", "description": "Recording bytes. Supports HEAD and a single Range header (206, or 416 when out of range)." } },
     "/poster/{id}": { "get": { "summary": "Poster", "description": "JPEG when one exists." } },
     "/openapi.json": { "get": { "summary": "OpenAPI", "description": "This document. Query lang selects the overlay." } },

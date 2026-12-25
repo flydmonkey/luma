@@ -1,10 +1,12 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 struct StartRequest
 {
     std::string outputPath;
+    std::string extension;
     std::string posterPath;
     std::string mode;
     int monitorIndex = 0;
@@ -18,9 +20,12 @@ struct StartRequest
     int fps = 30;
     int bitrateKbps = 8000;
     int quality = 0;
+    int segmentMinutes = 0;
+    int segmentMaxMegabytes = 0;
     bool hardware = true;
     bool systemAudio = true;
     bool microphone = false;
+    bool micMuted = false;
     std::string micId;
     double systemVolume = 1;
     double micVolume = 1;
@@ -47,6 +52,12 @@ struct StartRequest
     double markH = 0.08;
 };
 
+struct CompletedSegment
+{
+    std::string path;
+    double durationSeconds;
+};
+
 struct SessionStatus
 {
     bool ok = true;
@@ -58,6 +69,9 @@ struct SessionStatus
     double effectiveFps = 0;
     long long skippedFrames = 0;
     double encodedDurationSeconds = 0;
+    bool nativeSegments = false;
+    double segmentDurationSeconds = 0;
+    std::vector<CompletedSegment> completedSegments;
     std::string outputPath;
     std::string error;
     std::string warning;
@@ -66,18 +80,29 @@ struct SessionStatus
     std::string lostReason;
     double systemLevel = 0;
     double micLevel = 0;
+    bool blackScreen = false;
+    bool sustainedFrameDrops = false;
+    bool audioSilent = false;
+    // Only requested sources are checked in a preflight response.
+    bool targetAvailable = true;
+    bool systemAudioAvailable = true;
+    // During a session this means a microphone source is present, even if muted.
+    bool microphoneAvailable = false;
+    bool cameraAvailable = true;
 };
 
 bool ObsInit(std::string& error);
 void ObsShutdown();
 bool ObsReady();
+SessionStatus ObsPreflight(const StartRequest& request);
 SessionStatus ObsStart(const StartRequest& request);
 SessionStatus ObsPause(bool pause);
 SessionStatus ObsMute(bool muted);
 SessionStatus ObsVolume(double system, double mic);
-SessionStatus ObsStop();
+SessionStatus ObsStop(bool takeSegments = false);
 bool ObsWaitStop(unsigned long timeoutMs);
+bool ObsDrainForShutdown(unsigned long timeoutMs);
 void ObsJoinStop();
-SessionStatus ObsStatus();
+SessionStatus ObsStatus(bool takeSegments = false);
 std::string StatusToJson(const SessionStatus& status);
 StartRequest ParseStartRequest(const std::string& json);

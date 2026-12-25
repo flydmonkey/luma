@@ -52,7 +52,7 @@ public partial class App : Application
             return;
         }
 
-        Directory.CreateDirectory(Settings.SaveFolder);
+        // WatchSaveFolder handles offline media volumes. Keep Settings reachable for recovery.
         if (Settings.Lan.Enabled)
         {
             LanServer.Start();

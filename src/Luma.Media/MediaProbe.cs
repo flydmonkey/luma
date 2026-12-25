@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Globalization;
 using System.Text.RegularExpressions;
 
@@ -6,29 +5,43 @@ namespace Luma.Media;
 
 public static class MediaProbe
 {
-    public static string Describe(string path) => ReadProbe(path, 8000) ?? "";
+    public static string Describe(string path) =>
+        ReadProbeAsync(path, FfmpegLocator.Find(), TimeSpan.FromSeconds(8), default).GetAwaiter().GetResult() ?? "";
 
-    public static TimeSpan TryDuration(string path)
+    public static TimeSpan TryDuration(string path) => TryDurationAsync(path).GetAwaiter().GetResult();
+
+    public static Task<TimeSpan> TryDurationAsync(string path, CancellationToken token = default) =>
+        TryDurationAsync(path, FfmpegLocator.Find(), TimeSpan.FromSeconds(5), token);
+
+    internal static async Task<TimeSpan> TryDurationAsync(
+        string path, string? ffmpeg, TimeSpan timeout, CancellationToken token)
     {
-        var text = ReadProbe(path, 5000);
+        if (ffmpeg is null)
+        {
+            var media = await MediaDetails.TryReadWithWindowsAsync(path, timeout, token).ConfigureAwait(false);
+            return media?.Duration ?? TimeSpan.Zero;
+        }
+        var text = await ReadProbeAsync(path, ffmpeg, timeout, token).ConfigureAwait(false);
         if (text is null)
         {
             return TimeSpan.Zero;
         }
 
         var match = Regex.Match(text, @"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)");
-        if (!match.Success)
+        if (!match.Success ||
+            !int.TryParse(match.Groups[1].Value, CultureInfo.InvariantCulture, out var hours) ||
+            !int.TryParse(match.Groups[2].Value, CultureInfo.InvariantCulture, out var minutes) ||
+            !double.TryParse(match.Groups[3].Value, CultureInfo.InvariantCulture, out var seconds))
         {
             return TimeSpan.Zero;
         }
 
-        var seconds = double.Parse(match.Groups[3].Value, CultureInfo.InvariantCulture);
-        return new TimeSpan(int.Parse(match.Groups[1].Value), int.Parse(match.Groups[2].Value), 0) + TimeSpan.FromSeconds(seconds);
+        var totalSeconds = hours * 3600d + minutes * 60d + seconds;
+        return totalSeconds < TimeSpan.MaxValue.TotalSeconds ? TimeSpan.FromSeconds(totalSeconds) : TimeSpan.Zero;
     }
 
-    private static string? ReadProbe(string path, int timeoutMs)
+    private static async Task<string?> ReadProbeAsync(string path, string? ffmpeg, TimeSpan timeout, CancellationToken token)
     {
-        var ffmpeg = FfmpegLocator.Find();
         if (ffmpeg is null || !File.Exists(path))
         {
             return null;
@@ -36,32 +49,11 @@ public static class MediaProbe
 
         try
         {
-            var start = new ProcessStartInfo(ffmpeg)
-            {
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
-            start.ArgumentList.Add("-hide_banner");
-            start.ArgumentList.Add("-i");
-            start.ArgumentList.Add(path);
-            using var process = Process.Start(start);
-            if (process is null)
-            {
-                return null;
-            }
-
-            // Read concurrently so the timeout still applies when ffmpeg stops writing but never exits.
-            var text = process.StandardError.ReadToEndAsync();
-            if (!process.WaitForExit(timeoutMs))
-            {
-                try { process.Kill(entireProcessTree: true); } catch { /* ignore */ }
-                return null;
-            }
-
-            return text.Wait(1000) ? text.Result : null;
+            // ffmpeg -i intentionally has no output. It prints metadata and exits non-zero.
+            var result = await FfmpegProcess.RunAsync(ffmpeg, ["-i", path], timeout, token).ConfigureAwait(false);
+            return result.StandardError;
         }
-        catch
+        catch (Exception ex) when (ex is IOException or TimeoutException or System.ComponentModel.Win32Exception)
         {
             return null;
         }
@@ -102,26 +94,9 @@ public static class MediaProbe
 
         try
         {
-            var start = new ProcessStartInfo(ffmpeg)
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
-            start.ArgumentList.Add("-y");
-            start.ArgumentList.Add("-ss");
-            start.ArgumentList.Add("0.4");
-            start.ArgumentList.Add("-i");
-            start.ArgumentList.Add(mediaPath);
-            start.ArgumentList.Add("-frames:v");
-            start.ArgumentList.Add("1");
-            start.ArgumentList.Add("-vf");
-            start.ArgumentList.Add("scale=320:-1");
-            start.ArgumentList.Add(poster);
-            using var process = Process.Start(start);
-            if (process is not null && !process.WaitForExit(8000))
-            {
-                try { process.Kill(entireProcessTree: true); } catch { /* ignore */ }
-            }
+            FfmpegProcess.RunAsync(ffmpeg,
+                ["-y", "-ss", "0.4", "-i", mediaPath, "-frames:v", "1", "-vf", "scale=320:-1", poster],
+                TimeSpan.FromSeconds(8)).GetAwaiter().GetResult();
         }
         catch
         {

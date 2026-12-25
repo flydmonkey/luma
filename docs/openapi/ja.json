@@ -1,16 +1,20 @@
 {
   "info": {
     "title": "Luma · API",
-    "description": "ローカル制御 API。JSON は { ok, data, error } です。対象を選んでから開始します。待ち受けポートは変更できません。"
+    "description": "権限はデスクトップで一括設定します。View は録画状態と保存済み動画の閲覧、Control はデスクトップで選んだ対象の録画操作も可能です。Manage は対象の選択、スクリーンショット、設定、動画編集、ジョブと履歴の管理も行えます。権限不足は 403 です。"
   },
   "paths": {
     "/": { "get": { "summary": "LAN ページ", "description": "リモートパネル。アクセスキーがあるときは、先に解除フォームを表示します。" } },
     "/unlock": { "post": { "summary": "ロック解除", "description": "フォーム項目 access_key。成功すると luma_lan cookie を設定します。" } },
-    "/api/v1": { "get": { "summary": "疎通", "description": "data は { name: luma, control: true } です。" } },
-    "/api/v1/session": { "get": { "summary": "セッションと対象", "description": "data.session.state は idle、recording、paused、stopping です。" } },
+    "/api/v1": { "get": { "summary": "疎通", "description": "name、access、control、theme、resolvedLanguage を返します。View の control は false です。" } },
+    "/api/v1/session": { "get": { "summary": "セッションと対象", "description": "data.session.state は idle、recording、paused、stopping です。 ハードウェアエンコードの有無 usedHardware、実効フレームレート effectiveFps、スキップ数 skippedFrames、現在のファイルサイズ sizeBytes（バイト）を返します。 黒い画面 blackScreen、継続的なフレーム落ち sustainedFrameDrops、無音 audioSilent も含まれます。" } },
+    "/api/v1/preview": { "get": { "summary": "メイン画面のプレビュー" } },
+    "/api/v1/events": { "get": { "summary": "リアルタイム状態", "description": "SSE session イベントは GET /session の応答を返します。access イベントを受け取ったら再接続します。" } },
+    "/api/v1/jobs": { "get": { "summary": "メディア処理", "description": "Manage のみ。実行中と待機中のジョブ、直近 100 件の結果とファイル名、進捗を返します。" } },
+    "/api/v1/activity": { "get": { "summary": "リモート操作履歴", "description": "Manage のみ。直近 100 件をメモリ内に保存します。キーとリクエスト本文は含みません。" } },
     "/api/v1/session/start": { "post": { "summary": "開始", "description": "PUT /target で選んだ対象を開始します。data はセッションのスナップショットです。" } },
     "/api/v1/session/pause": { "post": { "summary": "一時停止または再開", "description": "進行中の録画を切り替えます。待機中はそのままです。" } },
-    "/api/v1/session/stop": { "post": { "summary": "停止", "description": "保存を始めてすぐ返します。idle になるまで GET /session をポーリングします。" } },
+    "/api/v1/session/stop": { "post": { "summary": "停止", "description": "recordingId を指定すると次の録画の誤停止を防げます。SSE またはセッションで同じ ID の saveState を確認してください。MOV の書き出し失敗時も lastSaved.id と lastSaved.verified を確認できます。" } },
     "/api/v1/targets": { "get": { "summary": "対象一覧", "description": "クエリ kind。項目は { id, title, detail, preview } です。選択はしません。" } },
     "/api/v1/targets/{kind}": { "get": { "summary": "種類別の対象", "description": "displays、windows、games、cameras、microphones、mics。games は空です。" } },
     "/api/v1/target": { "put": { "summary": "対象を選択", "description": "fullscreen、region、window、audio。開始の前に呼びます。" } },
@@ -22,15 +26,20 @@
       "post": { "summary": "設定の更新", "description": "PATCH と同じです。" }
     },
     "/api/v1/settings/reset": { "post": { "summary": "設定のリセット", "description": "初期設定に戻します。lan と saveFolder は残します。" } },
-    "/api/v1/library": { "get": { "summary": "ライブラリ", "description": "項目は id、name、length、duration、date、isAudio です。" } },
+    "/api/v1/library": { "get": { "summary": "ライブラリ", "description": "page、pageSize、search、since、sort のいずれかを指定すると data は {items, total, page, pageSize} です。省略すると配列になります。" } },
     "/api/v1/library/{id}": {
+      "get": { "summary": "録画を 1 件取得", "description": "ページや絞り込みに関係なく lastSaved.id から録画を開きます。" },
       "patch": { "summary": "名前の変更", "description": "本文 { name }。" },
-      "delete": { "summary": "削除", "description": "confirm=true のときだけ 1 件削除します。" }
+      "delete": { "summary": "削除", "description": "confirm=true で Windows のごみ箱へ移動します。ファイルが見つからない場合は記録のみ削除します。" }
     },
     "/api/v1/library/{id}/compress": { "post": { "summary": "圧縮", "description": "{ jobId } を返します。" } },
     "/api/v1/library/{id}/trim": { "post": { "summary": "トリム", "description": "本文は startSeconds と endSeconds。{ jobId } を返します。" } },
     "/api/v1/library/{id}/repair": { "post": { "summary": "修復", "description": "{ jobId } を返します。" } },
-    "/api/v1/jobs/{jobId}": { "get": { "summary": "ジョブ", "description": "status は running、done、error です。" } },
+    "/api/v1/jobs/{jobId}/retry": { "post": { "summary": "リモートジョブを再試行", "description": "Manage のみ。失敗またはキャンセルされた LAN ジョブで canRetry が true の場合に再試行し、新しい jobId を返します。" } },
+    "/api/v1/jobs/{jobId}": {
+      "get": { "summary": "ジョブ", "description": "queued または running の間は done、error、cancelled のいずれかになるまで確認します。progress は 0 から 1、remainingSeconds は推定残り秒数です。不明な値は null です。" },
+      "delete": { "summary": "ジョブをキャンセル", "description": "running の場合は GET で確認を続けます。終了済みの結果は変わりません。" }
+    },
     "/media/{id}": { "get": { "summary": "メディア", "description": "録画のバイト列。HEAD と単一の Range ヘッダーに対応します（206、範囲外は 416）。" } },
     "/poster/{id}": { "get": { "summary": "ポスター", "description": "あるとき JPEG を返します。" } },
     "/openapi.json": { "get": { "summary": "OpenAPI", "description": "この文書。クエリ lang で言語を選びます。" } },

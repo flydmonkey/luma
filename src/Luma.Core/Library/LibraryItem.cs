@@ -2,7 +2,7 @@ using System.ComponentModel;
 
 namespace Luma.Core.Library;
 
-public sealed class LibraryItem : INotifyPropertyChanged
+public sealed partial class LibraryItem : INotifyPropertyChanged
 {
     private TimeSpan _duration;
     private string _statusText = "";
@@ -17,7 +17,20 @@ public sealed class LibraryItem : INotifyPropertyChanged
     public required long SizeBytes { get; init; }
     public required DateTimeOffset Created { get; init; }
     public string? PosterPath { get; init; }
+    internal LibraryFileStamp? Stamp { get; init; }
     public bool Missing { get; init; }
+    public bool NeedsReview { get; init; }
+    public LibraryOrganization Organization { get; internal set; } = LibraryOrganization.Empty;
+    public string OrganizationText => string.Join("  ·  ", new[]
+    {
+        Organization.Favorite ? "★" : "", Organization.Category,
+        string.Join(" ", Organization.Tags.Select(tag => "#" + tag))
+    }.Where(value => value.Length > 0));
+
+    public bool SameVersionAs(LibraryItem other, MediaFingerprint? selectedVersion = null) =>
+        string.Equals(Path, other.Path, StringComparison.OrdinalIgnoreCase) &&
+        Missing == other.Missing && (Missing || Stamp is not null && Stamp == other.Stamp &&
+            (ReferenceEquals(this, other) || selectedVersion is null || MediaFingerprint.TryCapture(Path) == selectedVersion));
 
     public required TimeSpan Duration
     {

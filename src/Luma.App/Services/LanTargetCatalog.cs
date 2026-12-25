@@ -8,6 +8,21 @@ namespace Luma.App.Services;
 
 public static class LanTargetCatalog
 {
+    public static byte[] CapturePreview()
+    {
+        var display = DisplayCatalog.ListDisplays().First(d => d.X == 0 && d.Y == 0);
+        var scale = Math.Min(1, Math.Min(800d / display.Width, 450d / display.Height));
+        using var screen = new Bitmap(display.Width, display.Height, PixelFormat.Format24bppRgb);
+        using (var g = Graphics.FromImage(screen))
+            g.CopyFromScreen(0, 0, 0, 0, screen.Size);
+        using var small = new Bitmap(Math.Max(1, (int)(screen.Width * scale)), Math.Max(1, (int)(screen.Height * scale)));
+        using (var g = Graphics.FromImage(small))
+            g.DrawImage(screen, 0, 0, small.Width, small.Height);
+        using var stream = new MemoryStream();
+        small.Save(stream, ImageFormat.Jpeg);
+        return stream.ToArray();
+    }
+
     public static WebStillPayload CaptureWebStill()
     {
         var monitors = DisplayCatalog.ListDisplays()

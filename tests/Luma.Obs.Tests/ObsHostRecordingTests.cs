@@ -4,6 +4,7 @@ using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using Luma.Core.Lan;
+using Luma.Core.Library;
 using Luma.Core.Session;
 using Luma.Core.Settings;
 using Luma.Media;
@@ -13,7 +14,128 @@ namespace Luma.Obs.Tests;
 
 public sealed class ObsHostRecordingTests
 {
+    // Both inputs off feeds silence for M4A and a synthetic color source for the video containers.
+    private static RecordingRequest SyntheticRequest(string path)
+    {
+        var quality = QualitySettings.FromLevel(QualityLevel.Sd, 10);
+        quality.HardwareEncoding = false;
+        return new RecordingRequest
+        {
+            OutputPath = path,
+            Target = new CaptureTarget { Mode = CaptureMode.AudioOnly },
+            Quality = quality,
+            SegmentMinutes = 1,
+            CaptureSystemAudio = false,
+            CaptureMicrophone = false
+        };
+    }
+
     [Fact]
+    [Trait("Category", "LongRunning")]
+    [Trait("Category", "Synthetic")]
+    public async Task Synthetic_mov_publishes_a_validated_file_and_a_later_interrupted_take_is_flagged()
+    {
+        var folder = Directory.CreateTempSubdirectory("luma-finalize-");
+        try
+        {
+            var path = Path.Combine(folder.FullName, "first.mov");
+            var next = Path.Combine(folder.FullName, "second.mp4");
+            using (var host = new ObsHostClient())
+            {
+                var before = host.GetStatus();
+                var probe = await host.PreflightAsync(SyntheticRequest(path));
+                Assert.True(probe.Ok);
+                Assert.Equal("obs_x264", probe.EncoderName);
+                Assert.True(probe.TargetAvailable);
+                Assert.True(probe.Width > 0 && probe.Height > 0);
+                Assert.Same(before, host.GetStatus());
+                Assert.Empty(folder.EnumerateFileSystemInfos());
+                await host.StartAsync(SyntheticRequest(path));
+                Assert.True(host.GetStatus().NativeSegments);
+                Assert.Equal(path + ".partial.mkv", host.GetStatus().OutputPath);
+                await Task.Delay(2500);
+                var result = await host.StopAsync().WaitAsync(TimeSpan.FromSeconds(120));
+                Assert.Equal(path, result.OutputPath);
+                Assert.Equal(path, host.GetStatus().OutputPath);
+                Assert.Equal(new FileInfo(path).Length, result.Status.SizeBytes);
+                Assert.True(MediaProbe.TryDuration(path) > TimeSpan.Zero);
+                Assert.Empty(RecordingJournal.Pending(folder.FullName));
+                await host.StartAsync(SyntheticRequest(next));
+                await Task.Delay(4000);
+            }
+            // Dispose without StopAsync to simulate a lost host.
+            var catalog = new LibraryCatalog();
+            for (var i = 0; i < 40 && !catalog.List(folder.FullName).Any(item => item.NeedsReview); i++)
+                await Task.Delay(100);
+            Assert.Equal(next, Assert.Single(catalog.List(folder.FullName), item => item.NeedsReview).Path);
+        }
+        finally { folder.Delete(recursive: true); }
+    }
+
+    [Theory]
+    [InlineData("mp4")]
+    [InlineData("mov")]
+    [InlineData("mkv")]
+    [InlineData("flv")]
+    [InlineData("m4a")]
+    [Trait("Category", "LongRunning")]
+    [Trait("Category", "Synthetic")]
+    public async Task Native_muxer_splits_a_synthetic_stream_without_restarting_the_encoder(string extension)
+    {
+        var folder = Directory.CreateTempSubdirectory("luma-split-");
+        try
+        {
+            using var host = new ObsHostClient();
+            var name = $"first.{extension}";
+            var path = Path.Combine(folder.FullName, name);
+            var request = SyntheticRequest(path);
+            if (extension == "m4a")
+            {
+                var probe = await host.PreflightAsync(request);
+                Assert.True(probe.Ok);
+                Assert.Equal(0, probe.Width);
+                Assert.Equal(0, probe.Height);
+            }
+            await host.StartAsync(request);
+            Assert.True(host.GetStatus().NativeSegments);
+            Assert.Contains(extension == "mov" ? name + ".partial.mkv" : name, RecordingJournal.Pending(folder.FullName));
+            await Task.Delay(TimeSpan.FromSeconds(67));
+            // Also cover a boundary observed for the first time in the stop response.
+            if (extension != "flv") await host.RefreshStatusAsync();
+            Assert.False(host.GetStatus().BlackScreen);
+            Assert.False(host.GetStatus().AudioSilent);
+            var result = await host.StopAsync().WaitAsync(TimeSpan.FromSeconds(120));
+            Assert.True(result.Verified, result.Status.Warning);
+            Assert.False(result.MovFallback);
+            var files = folder.GetFiles($"*.{extension}");
+            Assert.Equal(2, files.Length);
+            Assert.NotEqual(name, Path.GetFileName(result.OutputPath));
+            Assert.True(result.Status.EncodedDuration > TimeSpan.FromMinutes(1));
+            Assert.InRange(result.Duration.TotalSeconds, 0.1, 15);
+            Assert.Empty(RecordingJournal.Pending(folder.FullName));
+            var first = LibraryFileInfo.TryGet(path);
+            Assert.NotNull(first);
+            Assert.InRange(first.Value.TotalSeconds, 58, 66);
+            foreach (var file in files)
+            {
+                var media = await MediaDetails.ReadAsync(file.FullName);
+                Assert.True(media.Duration > TimeSpan.Zero);
+                if (extension == "m4a")
+                {
+                    Assert.Empty(media.VideoCodec);
+                    Assert.Equal("aac", Assert.Single(media.Audio).Codec, ignoreCase: true);
+                }
+                else Assert.NotEmpty(media.VideoCodec);
+            }
+        }
+        finally
+        {
+            folder.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "DesktopCapture")]
     public async Task Host_records_playable_mp4()
     {
         if (ObsHostClient.FindHost() is null)
@@ -74,6 +196,7 @@ public sealed class ObsHostRecordingTests
     }
 
     [Fact]
+    [Trait("Category", "DesktopCapture")]
     public async Task Host_records_display_through_gdi_capture()
     {
         if (ObsHostClient.FindHost() is null)
@@ -107,6 +230,7 @@ public sealed class ObsHostRecordingTests
     }
 
     [Fact]
+    [Trait("Category", "DesktopCapture")]
     public async Task Host_splits_system_and_microphone_tracks_and_repair_keeps_them()
     {
         if (ObsHostClient.FindHost() is null)
@@ -160,6 +284,7 @@ public sealed class ObsHostRecordingTests
     }
 
     [Fact]
+    [Trait("Category", "DesktopCapture")]
     public async Task Display_recording_includes_screen_ink()
     {
         if (ObsHostClient.FindHost() is null || FfmpegLocator.Find() is not { } ffmpeg)
@@ -304,6 +429,7 @@ public sealed class ObsHostRecordingTests
     }
 
     [Fact]
+    [Trait("Category", "DesktopCapture")]
     public async Task Host_records_audio_only_m4a()
     {
         if (ObsHostClient.FindHost() is null)
@@ -340,6 +466,7 @@ public sealed class ObsHostRecordingTests
     }
 
     [Fact]
+    [Trait("Category", "DesktopCapture")]
     public async Task Killed_host_leaves_a_file_that_repair_can_open()
     {
         if (ObsHostClient.FindHost() is null)
@@ -390,6 +517,7 @@ public sealed class ObsHostRecordingTests
 
     [Fact]
     [Trait("Category", "LongRunning")]
+    [Trait("Category", "DesktopCapture")]
     public async Task Five_minute_display_recording_stays_within_one_second()
     {
         if (ObsHostClient.FindHost() is null)
@@ -425,6 +553,7 @@ public sealed class ObsHostRecordingTests
     }
 
     [Fact]
+    [Trait("Category", "DesktopCapture")]
     public async Task Lan_address_start_stop_writes_only_on_this_pc()
     {
         if (ObsHostClient.FindHost() is null)
@@ -432,14 +561,11 @@ public sealed class ObsHostRecordingTests
             return;
         }
 
-        var lan = Dns.GetHostAddresses(Dns.GetHostName())
-            .FirstOrDefault(address => address.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(address));
-        Assert.NotNull(lan);
         var folder = Path.Combine(Path.GetTempPath(), "luma-lan-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(folder);
         var storePath = Path.Combine(folder, "settings.json");
         var store = new SettingsStore(storePath);
-        var settings = store.Load();
+        var settings = new AppSettings();
         settings.Lan.Enabled = true;
         settings.Lan.Port = FreePort();
         settings.SaveFolder = folder;
@@ -470,10 +596,11 @@ public sealed class ObsHostRecordingTests
 
             return JsonSerializer.SerializeToElement(new { ok = true });
         };
-        server.Start();
+        server.StartForTests();
         Assert.True(server.IsRunning, server.LastError);
-        using var client = new HttpClient();
-        var root = $"http://{lan}:{settings.Lan.Port}";
+        using var client = new HttpClient(new HttpClientHandler { UseProxy = false });
+        var root = $"http://127.0.0.1:{settings.Lan.Port}";
+        Assert.Equal(root, Assert.Single(server.BoundUrls));
         var page = await client.GetStringAsync(root + "/");
         Assert.Contains("Luma", page);
         var started = await client.PostAsync(root + "/api/v1/session/start", new StringContent("{}", Encoding.UTF8, "application/json"));

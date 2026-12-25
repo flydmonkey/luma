@@ -6,6 +6,22 @@ namespace Luma.Core.Tests;
 public sealed class SettingsStoreTests
 {
     [Fact]
+    public void An_unusable_recording_folder_does_not_prevent_settings_recovery()
+    {
+        var folder = Directory.CreateTempSubdirectory("luma-offline-");
+        try
+        {
+            var blocked = Path.Combine(folder.FullName, "not-a-directory");
+            File.WriteAllText(blocked, "existing data");
+            var store = new SettingsStore(Path.Combine(folder.FullName, "settings.json"));
+            store.Save(new AppSettings { SaveFolder = blocked });
+            Assert.Equal(blocked, store.Load().SaveFolder);
+            Assert.Equal("existing data", File.ReadAllText(blocked));
+        }
+        finally { folder.Delete(recursive: true); }
+    }
+
+    [Fact]
     public void Factory_default_uses_dark_theme_follow_system_language_and_port_12345()
     {
         var settings = new AppSettings();

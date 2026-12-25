@@ -1,0 +1,58 @@
+name: Windows checks
+
+on:
+  pull_request:
+  push:
+    branches: [master, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "8.0.x"
+      - name: Check the browser client and API documents
+        run: |
+          node --check src/Luma.Core/Lan/Web/app.js
+          if ($LASTEXITCODE -ne 0) { throw "Invalid JavaScript" }
+          $base = Get-Content docs/openapi/openapi.json -Raw | ConvertFrom-Json
+          if (!$base.openapi -or !$base.paths) { throw "Invalid OpenAPI document" }
+          Get-ChildItem docs/openapi/*.json -Exclude openapi.json | ForEach-Object {
+            $spec = Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json
+            if (!$spec.info.title -or !$spec.paths) { throw "Invalid API translation in $_" }
+            if (Compare-Object $base.paths.PSObject.Properties.Name $spec.paths.PSObject.Properties.Name) {
+              throw "API translations out of sync in $_"
+            }
+          }
+      - name: Run managed tests without capture devices
+        run: ./tools/test-headless.ps1
+      - uses: actions/cache@v6
+        id: obs-cache
+        with:
+          path: |
+            third_party/obs
+            third_party/obs-src
+          key: windows-obs-${{ hashFiles('tools/fetch-obs-*.ps1') }}
+      - name: Prepare OBS dependencies
+        if: steps.obs-cache.outputs.cache-hit != 'true'
+        run: |
+          & ./tools/fetch-obs-runtime.ps1
+          & ./tools/fetch-obs-headers.ps1
+      - name: Compile the recording host and test health detection
+        run: ./tools/build-obs-host.ps1 -Configuration Release -RunTests
+      - name: Build the x64 desktop app
+        run: dotnet build src/Luma.App/Luma.App.csproj -c Release -p:Platform=x64

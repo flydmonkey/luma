@@ -60,11 +60,14 @@ jobs:
 
       - name: Build OBS host
         shell: pwsh
-        run: tools/build-obs-host.ps1 -Configuration Release
+        run: tools/build-obs-host.ps1 -Configuration Release -RunTests
 
       - name: Test
         shell: pwsh
-        run: dotnet test Luma.sln -c Release
+        run: |
+          & tools/test-headless.ps1
+          node --test tests/Luma.Core.Tests/LanHotkeys.test.cjs tests/Luma.Core.Tests/LanPreview.test.cjs
+          if ($LASTEXITCODE) { throw "Web tests failed" }
 
       - name: Publish
         shell: pwsh
@@ -86,6 +89,15 @@ jobs:
           }
           Add-Content -Path $env:GITHUB_ENV -Value "PUBLISH_DIR=$publish" -Encoding utf8NoBOM
 
+      - name: Sign application binaries
+        shell: pwsh
+        env:
+          LUMA_SIGN_PFX_BASE64: ${{ secrets.LUMA_SIGN_PFX_BASE64 }}
+          LUMA_SIGN_PASSWORD: ${{ secrets.LUMA_SIGN_PASSWORD }}
+          SIGN_REQUIRED: ${{ vars.LUMA_SIGN_REQUIRED }}
+        run: |
+          & tools/sign-release.ps1 -Required:($env:SIGN_REQUIRED -eq 'true') -Files @("$env:PUBLISH_DIR/Luma.exe", "$env:PUBLISH_DIR/Luma.ObsHost.exe")
+
       - name: Install Inno Setup
         shell: pwsh
         run: choco install innosetup --no-progress -y
@@ -106,6 +118,24 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
           $setup = Join-Path $out "Luma-$env:APP_VERSION-win-x64-setup.exe"
           if (-not (Test-Path $setup)) { throw "Installer not found: $setup" }
+
+          # Exercise an older installer identity without downloading or executing third-party builds.
+          & $iscc "/DMyAppVersion=0.0.1" "/DPublishDir=$publishDir" "/O$out" installer/luma.iss
+          if ($LASTEXITCODE) { throw "Baseline installer failed" }
+
+      - name: Sign installer
+        shell: pwsh
+        env:
+          LUMA_SIGN_PFX_BASE64: ${{ secrets.LUMA_SIGN_PFX_BASE64 }}
+          LUMA_SIGN_PASSWORD: ${{ secrets.LUMA_SIGN_PASSWORD }}
+          SIGN_REQUIRED: ${{ vars.LUMA_SIGN_REQUIRED }}
+        run: |
+          & tools/sign-release.ps1 -Required:($env:SIGN_REQUIRED -eq 'true') -Files "dist/Luma-$env:APP_VERSION-win-x64-setup.exe"
+
+      - name: Verify install, upgrade and uninstall
+        shell: pwsh
+        run: |
+          & tools/test-installer.ps1 -PreviousSetup "dist/Luma-0.0.1-win-x64-setup.exe" -Setup "dist/Luma-$env:APP_VERSION-win-x64-setup.exe" -PublishDir $env:PUBLISH_DIR
 
       - name: Create draft release
         env:
@@ -159,6 +189,19 @@ jobs:
             $archive.Dispose()
           }
 
+      - name: Create SHA256 manifest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        shell: pwsh
+        run: |
+          $base = "Luma-$($env:GITHUB_REF_NAME.Substring(1))-win-x64"
+          gh release download "$env:GITHUB_REF_NAME" --pattern "$base-setup.exe"
+          if ($LASTEXITCODE) { throw 'Installer download failed' }
+          Get-FileHash -Algorithm SHA256 -LiteralPath "$base-setup.exe","$base.zip" | ForEach-Object {
+            "$($_.Hash.ToLowerInvariant())  $(Split-Path $_.Path -Leaf)"
+          } | Set-Content -Encoding ascii "$base-SHA256.txt"
+
       - name: Upload portable zip
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -166,4 +209,4 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          gh release upload "$GITHUB_REF_NAME" "Luma-${GITHUB_REF_NAME#v}-win-x64.zip" --clobber
+          gh release upload "$GITHUB_REF_NAME" "Luma-${GITHUB_REF_NAME#v}-win-x64.zip" "Luma-${GITHUB_REF_NAME#v}-win-x64-SHA256.txt" --clobber

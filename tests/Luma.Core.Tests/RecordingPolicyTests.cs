@@ -1,10 +1,66 @@
 using Luma.Core.Localization;
 using Luma.Core.Session;
+using Luma.Core.Settings;
 
 namespace Luma.Core.Tests;
 
 public sealed class RecordingPolicyTests
 {
+    [Fact]
+    public void Segment_duration_uses_only_encoded_time_and_waits_for_resume()
+    {
+        var settings = new AutomationSettings { SegmentEnabled = true, SegmentMinutes = 10 };
+        EngineStatus At(SessionPhase phase, int seconds) =>
+            new() { Phase = phase, EncodedDuration = TimeSpan.FromSeconds(seconds) };
+
+        Assert.False(SegmentGate.Due(settings, At(SessionPhase.Paused, 600)));
+        Assert.False(SegmentGate.Due(settings, At(SessionPhase.Recording, 599)));
+        Assert.True(SegmentGate.Due(settings, At(SessionPhase.Recording, 600)));
+        settings.SegmentEnabled = false;
+        Assert.False(SegmentGate.Due(settings, At(SessionPhase.Recording, 601)));
+    }
+
+    [Fact]
+    public void Mov_segment_size_uses_open_muxer_file_before_destination_exists()
+    {
+        var settings = new AutomationSettings { SegmentEnabled = true, SegmentMaxMegabytes = 1 };
+        var destination = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.mov");
+        var status = new EngineStatus { Phase = SessionPhase.Recording, OutputPath = destination + ".partial.mkv" };
+        Assert.False(SegmentGate.Due(settings, status));
+        using var output = new FileStream(status.OutputPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 4096, FileOptions.DeleteOnClose);
+        output.SetLength(1024 * 1024 - 1);
+        Assert.False(SegmentGate.Due(settings, status));
+        output.SetLength(1024 * 1024);
+        Assert.False(File.Exists(destination));
+        Assert.True(SegmentGate.Due(settings, status));
+    }
+
+    [Fact]
+    public void Same_second_outputs_preserve_both_finished_and_recoverable_recordings()
+    {
+        var folder = Directory.CreateTempSubdirectory("luma-");
+        try
+        {
+            var time = new DateTime(2026, 1, 2, 3, 4, 5);
+            string Next() => RecordingFiles.NextOutputPath(folder.FullName, CaptureMode.Display, RecordingContainers.Mov, time);
+            var first = Next();
+            File.WriteAllText(first, "saved");
+            var second = Next();
+            Assert.NotEqual(first, second);
+            File.WriteAllText(second + ".partial.mkv", "recoverable");
+
+            var third = Next();
+            Assert.NotEqual(first, third);
+            Assert.NotEqual(second, third);
+            Assert.EndsWith(".mov", third);
+            Assert.EndsWith(".m4a", RecordingFiles.NextOutputPath(folder.FullName, CaptureMode.AudioOnly, RecordingContainers.Mov, time));
+        }
+        finally
+        {
+            folder.Delete(recursive: true);
+        }
+    }
+
     [Fact]
     public void Ten_minute_segment_splits_and_keeps_the_first_file_playing()
     {

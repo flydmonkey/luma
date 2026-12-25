@@ -1,16 +1,20 @@
 {
   "info": {
     "title": "Luma · API 文档",
-    "description": "本机控制接口。JSON 为 { ok, data, error }。先选择目标再开始。不能在这里修改监听端口。"
+    "description": "在桌面端统一设置远程权限。View 可查看录制状态和已保存的成片。Control 还可对桌面选定的目标开始、暂停和停止录制。Manage 还可选择目标、截图、改设置、管理成片、任务和操作记录。权限不足返回 403。"
   },
   "paths": {
     "/": { "get": { "summary": "局域网页面", "description": "远程面板。已设置访问密钥时，先显示解锁页。" } },
     "/unlock": { "post": { "summary": "解锁", "description": "表单字段 access_key。成功后写入 luma_lan cookie。" } },
-    "/api/v1": { "get": { "summary": "探测", "description": "data 为 { name: luma, control: true }。" } },
-    "/api/v1/session": { "get": { "summary": "会话和目标", "description": "data.session.state 为 idle、recording、paused 或 stopping。" } },
+    "/api/v1": { "get": { "summary": "探测", "description": "返回 name、access、control、theme 和 resolvedLanguage。View 的 control 为 false。" } },
+    "/api/v1/session": { "get": { "summary": "会话和目标", "description": "data.session.state 为 idle、recording、paused 或 stopping。 返回硬件编码状态 usedHardware、实际帧率 effectiveFps、丢帧数 skippedFrames 和当前文件字节数 sizeBytes。 健康提示包括黑屏 blackScreen、持续掉帧 sustainedFrameDrops 和无声 audioSilent。" } },
+    "/api/v1/preview": { "get": { "summary": "主屏幕低帧率预览" } },
+    "/api/v1/events": { "get": { "summary": "实时状态", "description": "SSE 的 session 事件携带 GET /session 响应。收到 access 事件后重新连接。" } },
+    "/api/v1/jobs": { "get": { "summary": "后期任务", "description": "仅 Manage 可用。列出活跃任务和最近 100 条结果，含文件名与进度。" } },
+    "/api/v1/activity": { "get": { "summary": "远程操作记录", "description": "仅 Manage 可用。内存中保留最近 100 条操作，不保存密钥或请求正文。" } },
     "/api/v1/session/start": { "post": { "summary": "开始", "description": "开始 PUT /target 选中的目标。data 是会话快照。" } },
     "/api/v1/session/pause": { "post": { "summary": "暂停或继续", "description": "切换正在进行的录制。空闲时保持空闲。" } },
-    "/api/v1/session/stop": { "post": { "summary": "停止", "description": "开始保存并立刻返回。轮询 GET /session，直到 idle。" } },
+    "/api/v1/session/stop": { "post": { "summary": "停止", "description": "可传 recordingId 防止误停下一次录制。通过实时事件或会话查询核对同一 ID 的 saveState。用 lastSaved.id 定位文件，MOV 回退时也要检查 lastSaved.verified。" } },
     "/api/v1/targets": { "get": { "summary": "目标列表", "description": "查询参数 kind。条目为 { id, title, detail, preview }。不会选中其中一项。" } },
     "/api/v1/targets/{kind}": { "get": { "summary": "按种类列出目标", "description": "displays、windows、games、cameras、microphones 或 mics。games 为空。" } },
     "/api/v1/target": { "put": { "summary": "选择目标", "description": "fullscreen、region、window 或 audio。开始之前调用。" } },
@@ -22,15 +26,20 @@
       "post": { "summary": "更新设置", "description": "与 PATCH 相同。" }
     },
     "/api/v1/settings/reset": { "post": { "summary": "重置设置", "description": "恢复出厂设置，保留 lan 和 saveFolder。" } },
-    "/api/v1/library": { "get": { "summary": "片库", "description": "字段为 id、name、length、duration、date、isAudio。" } },
+    "/api/v1/library": { "get": { "summary": "片库", "description": "传入 page、pageSize、search、since 或 sort 时，data 为 {items, total, page, pageSize}。不传这些参数时仍为数组。" } },
     "/api/v1/library/{id}": {
+      "get": { "summary": "查看单条录制", "description": "通过 lastSaved.id 定位实际文件，不受分页和筛选影响。" },
       "patch": { "summary": "重命名", "description": "请求体 { name }。" },
-      "delete": { "summary": "删除", "description": "仅当 confirm=true 时删除一条。" }
+      "delete": { "summary": "删除", "description": "传入 confirm=true 后将文件移入 Windows 回收站，缺失的文件仅移除记录。" }
     },
     "/api/v1/library/{id}/compress": { "post": { "summary": "压缩", "description": "返回 { jobId }。" } },
     "/api/v1/library/{id}/trim": { "post": { "summary": "裁剪", "description": "请求体 startSeconds 和 endSeconds。返回 { jobId }。" } },
     "/api/v1/library/{id}/repair": { "post": { "summary": "修复", "description": "返回 { jobId }。" } },
-    "/api/v1/jobs/{jobId}": { "get": { "summary": "作业", "description": "status 为 running、done 或 error。" } },
+    "/api/v1/jobs/{jobId}/retry": { "post": { "summary": "重试远程任务", "description": "仅 Manage 可重试 canRetry 为 true 的失败或取消的局域网任务。返回新的 jobId。" } },
+    "/api/v1/jobs/{jobId}": {
+      "get": { "summary": "作业", "description": "处于 queued 或 running 时继续查询，直到 done、error 或 cancelled。进度 progress 为 0 到 1，预计剩余秒数为 remainingSeconds，未知时两者均可为 null。" },
+      "delete": { "summary": "取消任务", "description": "如果仍为 running，继续通过 GET 查询。已结束的任务保持原结果。" }
+    },
     "/media/{id}": { "get": { "summary": "媒体文件", "description": "录制文件字节。支持 HEAD 和单个 Range 请求头（返回 206，越界返回 416）。" } },
     "/poster/{id}": { "get": { "summary": "海报", "description": "有海报时返回 JPEG。" } },
     "/openapi.json": { "get": { "summary": "OpenAPI", "description": "本文档。查询参数 lang 选择语言。" } },

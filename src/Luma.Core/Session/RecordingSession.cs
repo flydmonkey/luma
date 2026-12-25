@@ -6,6 +6,7 @@ public sealed class RecordingSession
     private readonly object _gate = new();
     private readonly SemaphoreSlim _operation = new(1, 1);
     private SessionPhase _phase = SessionPhase.Idle;
+    private bool _awaitingIdle;
 
     public RecordingSession(IRecordingEngine engine)
     {
@@ -18,6 +19,7 @@ public sealed class RecordingSession
         {
             lock (_gate)
             {
+                ReconcileStop();
                 return _phase;
             }
         }
@@ -30,6 +32,7 @@ public sealed class RecordingSession
         {
             lock (_gate)
             {
+                ReconcileStop();
                 if (_phase != SessionPhase.Idle)
                 {
                     throw new InvalidOperationException(Localization.CoreText.T("session.busy"));
@@ -84,6 +87,22 @@ public sealed class RecordingSession
         }
     }
 
+    // Keep one stop operation alive through a slow native drain or file check.
+    // Notify on the caller's synchronization context without cancelling the pipe read.
+    public async Task<RecordingResult> StopWithNoticeAsync(TimeSpan delay, Action notify)
+    {
+        var stop = StopAsync();
+        try
+        {
+            return await stop.WaitAsync(delay);
+        }
+        catch (TimeoutException)
+        {
+            if (!stop.IsCompleted) notify();
+            return await stop;
+        }
+    }
+
     public async Task<RecordingResult> StopAsync()
     {
         await _operation.WaitAsync().ConfigureAwait(false);
@@ -98,9 +117,11 @@ public sealed class RecordingSession
             }
             finally
             {
-                SetPhase(_engine.GetStatus().Phase == SessionPhase.Processing
-                    ? SessionPhase.Processing
-                    : SessionPhase.Idle);
+                lock (_gate)
+                {
+                    _phase = _engine.GetStatus().Phase;
+                    _awaitingIdle = _phase == SessionPhase.Processing;
+                }
             }
         }
         finally
@@ -111,17 +132,28 @@ public sealed class RecordingSession
 
     public EngineStatus GetStatus()
     {
-        var status = _engine.GetStatus();
         lock (_gate)
         {
+            var status = _engine.GetStatus();
+            ReconcileStop(status);
             if (_phase is SessionPhase.Recording or SessionPhase.Paused
                 && status.Phase is SessionPhase.Recording or SessionPhase.Paused)
             {
                 _phase = status.Phase;
             }
+            return status;
         }
+    }
 
-        return status;
+    // Only a stop that has already returned can be reconciled this way. The
+    // native host goes idle before file validation and remuxing have completed.
+    private void ReconcileStop(EngineStatus? status = null)
+    {
+        if (_awaitingIdle && (status ?? _engine.GetStatus()).Phase == SessionPhase.Idle)
+        {
+            _awaitingIdle = false;
+            _phase = SessionPhase.Idle;
+        }
     }
 
     private void RequirePhase(SessionPhase expected, string message) => RequirePhase([expected], message);

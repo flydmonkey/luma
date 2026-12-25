@@ -30,6 +30,10 @@ public sealed partial class MainWindow
         LanPlaybackBox.IsOn = Settings.Lan.Enabled;
         LanPortBox.Text = Settings.Lan.Port.ToString();
         LanKeyBox.Password = Settings.Lan.AccessKey;
+        AutoUpdateSwitch.IsOn = Settings.CheckForUpdates;
+        ApprovalSwitch.IsOn = Settings.Lan.RequireApproval;
+        RemotePreviewSwitch.IsOn = Settings.Lan.AllowPreview;
+        LanAccessBox.SelectedIndex = (int)(Enum.IsDefined(Settings.Lan.Access) ? Settings.Lan.Access : LanAccess.View);
         HomeSystemAudioBox.IsOn = Settings.Audio.CaptureSystem;
         HomeMicBox.IsOn = Settings.Audio.CaptureMicrophone;
         SystemAudioBox.IsOn = Settings.Audio.CaptureSystem;
@@ -150,11 +154,11 @@ public sealed partial class MainWindow
             Settings.MonitorIndex = monitor;
         }
 
-        QueueSettingsSave();
         if (HotkeyKey(Settings.Hotkeys) != _appliedHotkeys)
         {
             TryApplyHotkeys(silent: true);
         }
+        else QueueSettingsSave();
 
         ApplyLogonTask();
     }
@@ -510,6 +514,13 @@ public sealed partial class MainWindow
         SetTile(ScreenshotButton, UiCopy.T("home.mode.shot"));
         SetTile(ModeAudioButton, UiCopy.T("home.mode.audio"));
         StartButton.Content = UiCopy.T("home.start");
+        PreflightButton.Content = UiCopy.T("check.title");
+        TrialButton.Content = UiCopy.T("trial.button");
+        ToolTipService.SetToolTip(TrialButton, UiCopy.T("trial.hint"));
+        ToolTipService.SetToolTip(DevicePreviewButton, UiCopy.T("preview.title"));
+        AutomationProperties.SetName(DevicePreviewButton, UiCopy.T("preview.title"));
+        BookmarkButton.Content = UiCopy.T("bookmarks.title");
+        PreviewBookmarksButton.Label = UiCopy.T("bookmarks.title");
         PauseButton.Content = UiCopy.T("home.pause");
         StopButton.Content = UiCopy.T("home.stop");
         HomeSystemAudioBox.Header = UiCopy.T("home.system");
@@ -543,6 +554,7 @@ public sealed partial class MainWindow
         LanKeyDesc.Text = UiCopy.T("settings.key.desc");
         LanAddressCard.Header = UiCopy.T("settings.address");
         LanCopyButton.Content = UiCopy.T("settings.copy");
+        LocalizeLanOptions();
         SystemAudioCard.Header = UiCopy.T("settings.audio.system");
         MicCard.Header = UiCopy.T("settings.audio.mic");
         MicDeviceCard.Header = UiCopy.T("settings.audio.micdev");
@@ -560,6 +572,7 @@ public sealed partial class MainWindow
         AnnotationCard.Description = UiCopy.T("settings.aids.ink.desc");
         FormatCard.Header = UiCopy.T("settings.format");
         FormatCard.Description = UiCopy.T("settings.format.desc");
+        InitializePresets();
         FpsCard.Header = UiCopy.T("settings.fps");
         FpsCard.Description = UiCopy.T("settings.fps.desc");
         HardwareCard.Header = UiCopy.T("settings.hw");
@@ -597,6 +610,10 @@ public sealed partial class MainWindow
         SilentModeCard.Header = UiCopy.T("settings.silent");
         SilentModeCard.Description = UiCopy.T("settings.silent.desc");
         PreviewBarButton.Label = UiCopy.T("lib.preview");
+        CopyPathButton.Label = UiCopy.T("lib.copy.path");
+        PreviewFolderButton.Label = UiCopy.T("lib.folder");
+        FfmpegCard.Description = UiCopy.T(Luma.Media.FfmpegLocator.Find() is null ? "lib.noffmpeg" : "lib.ffmpeg");
+        JobCancel.Content = UiCopy.T("common.cancel");
         RenameBarButton.Label = UiCopy.T("lib.rename");
         DeleteBarButton.Label = UiCopy.T("lib.delete");
         RepairBarButton.Text = UiCopy.T("lib.repair");
@@ -609,6 +626,7 @@ public sealed partial class MainWindow
         LibraryEmptyStartButton.Content = UiCopy.T("home.start");
         LibraryEmptyFolderButton.Content = UiCopy.T("lib.folder");
         LibraryColName.Text = UiCopy.T("lib.col.name");
+        LocalizeLibraryFilters();
         LibraryColSize.Text = UiCopy.T("lib.col.size");
         LibraryColDuration.Text = UiCopy.T("lib.col.duration");
         LibraryColDate.Text = UiCopy.T("lib.col.date");
@@ -664,7 +682,8 @@ public sealed partial class MainWindow
         ResetCard.Header = UiCopy.T("settings.reset.header");
         ResetCard.Description = UiCopy.T("settings.reset.desc");
         ResetButton.Content = UiCopy.T("settings.reset");
-        AboutExpander.Description = "1.0.0 · " + UiCopy.T("about.tagline");
+        LocalizeUpdates();
+        AboutExpander.Description = typeof(App).Assembly.GetName().Version?.ToString(3) + " · " + UiCopy.T("about.tagline");
         PrivacyCard.Header = UiCopy.T("about.privacy");
         TermsCard.Header = UiCopy.T("about.terms");
         ProjectCard.Header = UiCopy.T("about.project");
@@ -759,8 +778,11 @@ public sealed partial class MainWindow
         if (_loadingSettings || HomeQualityBox.SelectedItem is not ComboBoxItem item || item.Tag is not string tag) return;
         if (Enum.TryParse<QualityLevel>(tag, out var level))
         {
-            Settings.Quality = QualitySettings.FromLevel(level, SelectedFps());
+            var quality = QualitySettings.FromLevel(level, SelectedFps());
+            quality.HardwareEncoding = Settings.Quality.HardwareEncoding;
+            Settings.Quality = quality;
             SaveSettings();
+            UpdateIdleSummary();
         }
     }
 
@@ -944,6 +966,7 @@ public sealed partial class MainWindow
     {
         if (_loadingSettings) return;
         Settings.Lan.AccessKey = LanKeyBox.Password ?? "";
+        App.LanServer.RevokeSessions();
         SaveSettings();
     }
 
@@ -973,6 +996,7 @@ public sealed partial class MainWindow
         LanPortCard.IsEnabled = Settings.Lan.Enabled;
         LanKeyCard.IsEnabled = Settings.Lan.Enabled;
         LanCopyButton.IsEnabled = Settings.Lan.Enabled && App.LanServer.IsRunning;
+        LanQrButton.IsEnabled = LanCopyButton.IsEnabled && lan is not null;
     }
 
     private async void ChangeFolder_Click(object sender, RoutedEventArgs e)
@@ -1015,13 +1039,17 @@ public sealed partial class MainWindow
             return;
         }
 
-        Settings = App.SettingsStore.Reset();
+        try { CommitPreferences(new AppSettings()); }
+        catch (Exception ex)
+        {
+            ShowBanner(ex.Message, InfoBarSeverity.Error);
+            return;
+        }
         UiCopy.SetLanguage(UiLanguages.ResolveEffective(Settings.UiLanguage));
         LoadSettingsIntoUi();
         AppTheme.ApplyToWindow(this, Settings.Theme);
         NativeMenuTheme.Apply(Settings.Theme);
         _tray.ApplyLanguage();
-        TryApplyHotkeys(silent: true);
         ApplyLogonTask();
         if (Settings.Lan.Enabled) App.LanServer.Start();
         else App.LanServer.Stop();
@@ -1043,7 +1071,8 @@ public sealed partial class MainWindow
         var ctrl = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
         var alt = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Menu).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
         var shift = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
-        var win = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.LeftWindows).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+        var win = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.LeftWindows).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down)
+            || InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.RightWindows).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
         box.Text = HotkeyService.FormatGesture(ctrl, alt, shift, win, e.Key.ToString());
         PersistSettingsFromUi();
     }

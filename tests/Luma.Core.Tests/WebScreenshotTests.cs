@@ -49,6 +49,7 @@ public sealed class WebScreenshotTests
     }
 
     [Fact]
+    [Trait("Category", "DesktopCapture")]
     public void Capture_matches_the_monitor_rectangle()
     {
         var payload = WebStill.Capture([(0, 0, 32, 24)], []);
@@ -72,7 +73,7 @@ public sealed class WebScreenshotTests
             [(0, 0, 16, 16)],
             []);
 
-        using var client = new HttpClient();
+        using var client = new HttpClient(new HttpClientHandler { UseProxy = false });
         var shot = await client.GetStringAsync(host.Url + "/api/v1/screenshot");
         Assert.Contains(marker, shot);
         Assert.Empty(Directory.EnumerateFiles(host.Folder, "*.png"));
@@ -95,7 +96,7 @@ public sealed class WebScreenshotTests
         host.Server.CaptureWindowStill = index =>
             index == 2 ? WebStill.Describe(Png(8, 8), [(0, 0, 8, 8)], [("note:class:notepad.exe", "Notepad", 0, 0, 8, 8)]) : null;
 
-        using var client = new HttpClient();
+        using var client = new HttpClient(new HttpClientHandler { UseProxy = false });
         var body = await client.GetStringAsync(host.Url + "/api/v1/screenshot?windowIndex=2");
         using var doc = JsonDocument.Parse(body);
         Assert.Equal(8, doc.RootElement.GetProperty("data").GetProperty("width").GetInt32());
@@ -116,7 +117,7 @@ public sealed class WebScreenshotTests
             return Task.FromResult<string?>("hello");
         };
         var png = Convert.ToBase64String(Png(16, 16));
-        using var client = new HttpClient();
+        using var client = new HttpClient(new HttpClientHandler { UseProxy = false });
         var response = await client.PostAsync(
             host.Url + "/api/v1/screenshot/ocr",
             new StringContent("{\"png\":\"" + png + "\"}", Encoding.UTF8, "application/json"));
@@ -136,7 +137,7 @@ public sealed class WebScreenshotTests
         host.Server.CaptureWebStill = () => WebStill.Describe(png, [(0, 0, 16, 16)], []);
         host.Settings.Lan.AccessKey = "secret";
 
-        using var client = new HttpClient();
+        using var client = new HttpClient(new HttpClientHandler { UseProxy = false });
         var denied = await client.GetAsync(host.Url + "/api/v1/screenshot");
         var deniedBody = await denied.Content.ReadAsStringAsync();
         Assert.Equal(HttpStatusCode.Unauthorized, denied.StatusCode);
@@ -170,7 +171,7 @@ public sealed class WebScreenshotTests
         };
         host.Server.CaptureWebStill = () => WebStill.Describe(Png(16, 16), [(0, 0, 16, 16)], []);
 
-        using var client = new HttpClient();
+        using var client = new HttpClient(new HttpClientHandler { UseProxy = false });
         var before = await client.GetStringAsync(host.Url + "/api/v1/session");
         var callsAfterStatus = calls;
         await client.GetStringAsync(host.Url + "/api/v1/screenshot");
@@ -262,13 +263,13 @@ public sealed class WebScreenshotTests
             var folder = Path.Combine(Path.GetTempPath(), "luma-tests", Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(folder);
             var store = new SettingsStore(Path.Combine(folder, "settings.json"));
-            var settings = store.Load();
+            var settings = new AppSettings();
             settings.Lan.Enabled = true;
             settings.Lan.Port = FreePort();
             settings.Lan.AccessKey = "";
             settings.SaveFolder = folder;
             var server = new LanServer(store, () => settings);
-            server.Start();
+            server.StartForTests();
             Assert.True(server.IsRunning, server.LastError);
             return Task.FromResult(new Host
             {

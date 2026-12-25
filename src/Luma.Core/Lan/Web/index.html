@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="dark" data-shell="record">
+<html lang="zh-CN" data-theme="dark" data-shell="record" data-access="View">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -22,6 +22,9 @@
       <button type="button" data-go="library" title="我的视频" aria-label="我的视频">
         <span class="icon" aria-hidden="true">&#xE8B7;</span>
       </button>
+      <button type="button" data-go="operations" data-i18n-title="page.operations" title="任务与记录" aria-label="任务与记录">
+        <svg width="18" height="18" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.7" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 11a9 9 0 1 1 2 7M3 5v6h6M12 7v5l3 2"/></svg>
+      </button>
       <button type="button" data-go="settings" title="设置" aria-label="设置">
         <span class="icon" aria-hidden="true">&#xE713;</span>
       </button>
@@ -29,8 +32,10 @@
   </header>
 
   <main id="recordPage" class="page-body record">
+    <p id="accessLabel" class="access-label"></p>
     <p id="elapsed" class="elapsed" hidden>00:00:00</p>
     <p id="status" class="status">显示器  ·  系统声开 · 麦关</p>
+    <p id="recordWarning" class="err" role="status" hidden></p>
     <div class="modes" role="group" data-i18n-aria="modes.aria" aria-label="采集模式">
       <button type="button" class="mode on" data-mode="fullscreen">
         <span class="icon" aria-hidden="true">&#xE7F8;</span>
@@ -81,13 +86,19 @@
       <button id="pauseBtn" type="button">暂停</button>
       <button id="stopBtn" type="button">停止</button>
     </div>
+    <section id="screenPreview" hidden>
+      <button type="button" id="screenToggle" class="wide" aria-expanded="false" aria-controls="screenFrame"></button>
+      <img id="screenFrame" hidden alt="">
+      <p id="screenError" class="err" role="status" hidden></p>
+    </section>
     <div id="sessionOverlay" class="session-overlay" hidden>
       <div id="processingPanel" class="overlay-card" hidden>
         <span class="ring" aria-hidden="true"></span>
         <p data-i18n="rec.processing">正在处理中</p>
+        <button id="processingClose" type="button" data-i18n="common.close">关闭</button>
       </div>
-      <div id="savedPanel" class="overlay-card" hidden>
-        <p class="saved-title" data-i18n="rec.saved">已保存</p>
+      <div id="savedPanel" class="overlay-card" role="status" hidden>
+        <p id="savedTitle" class="saved-title"></p>
         <p id="savedFile" class="saved-file"></p>
         <p id="savedWarning" class="saved-file" hidden></p>
         <div class="saved-actions">
@@ -99,6 +110,7 @@
   </main>
 
   <main id="libraryPage" class="page-body library" hidden>
+    <div id="libraryJobs"></div>
     <div id="libraryListPane">
       <div class="bar" role="toolbar" data-i18n-aria="page.library" aria-label="我的视频">
         <button id="libPreview" class="appbar" type="button" disabled>
@@ -124,6 +136,17 @@
           </div>
         </div>
       </div>
+      <div class="library-filters">
+        <input type="search" id="libSearch" data-i18n-aria="lib.search" autocomplete="off">
+        <label><span data-i18n="lib.since">起始日期</span><input type="date" id="libSince"></label>
+        <select id="libSort" data-i18n-aria="lib.sort">
+          <option value="newest" data-i18n="lib.newest">最新优先</option>
+          <option value="name" data-i18n="lib.col.name">名称</option>
+          <option value="largest" data-i18n="lib.largest">最大优先</option>
+        </select>
+        <button id="libReset" type="button" data-i18n="lib.reset">重置</button>
+      </div>
+      <p id="libNoMatches" class="muted" role="status" data-i18n="lib.noMatches" hidden>没有符合条件的录制。</p>
       <div id="libraryEmpty" class="empty" hidden>
         <span class="icon empty-icon" aria-hidden="true">&#xE8B7;</span>
         <p class="lead" data-i18n="lib.empty">还没有成片</p>
@@ -134,6 +157,11 @@
       <div id="libraryTable" hidden>
         <div class="cols"><span></span><span></span><span data-i18n="lib.col.name">名称</span><span data-i18n="lib.col.size">大小</span><span data-i18n="lib.col.duration">时长</span><span data-i18n="lib.col.date">日期</span></div>
         <div id="libraryRows" class="list" role="listbox" data-i18n-aria="page.library" aria-label="我的视频" aria-multiselectable="true"></div>
+        <div id="libraryPager" class="library-pager">
+          <button id="libPrev" type="button" data-i18n="lib.previous">上一页</button>
+          <span class="muted" id="libRange" role="status"></span>
+          <button id="libNext" type="button" data-i18n="lib.next">下一页</button>
+        </div>
       </div>
     </div>
     <div id="libraryViewer" class="viewer" hidden>
@@ -149,6 +177,14 @@
 
   <main id="settingsPage" class="page-body settings" hidden>
     <div id="settingsHost" class="settings-host"></div>
+  </main>
+  <main id="operationsPage" class="page-body" hidden>
+    <div class="operation-tabs">
+      <button type="button" id="jobsTab" aria-pressed="true" data-i18n="operations.jobs">后期任务</button>
+      <button type="button" id="activityTab" aria-pressed="false" data-i18n="operations.activity">操作记录</button>
+      <button type="button" id="refreshOperations" data-i18n="lib.refresh">刷新</button>
+    </div>
+    <div id="operationRows"></div>
   </main>
   </div>
 

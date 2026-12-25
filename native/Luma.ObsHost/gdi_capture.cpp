@@ -93,7 +93,14 @@ ScreenRect ReadScreenRect(const std::wstring& device)
     return rect;
 }
 
-void DrawCursor(HDC target, const ScreenRect& rect)
+struct CursorHotspot
+{
+    HCURSOR handle = nullptr;
+    int x = 0;
+    int y = 0;
+};
+
+void DrawCursor(HDC target, const ScreenRect& rect, CursorHotspot& hotspot)
 {
     CURSORINFO info{};
     info.cbSize = sizeof(info);
@@ -102,22 +109,27 @@ void DrawCursor(HDC target, const ScreenRect& rect)
         return;
     }
 
-    ICONINFO icon{};
-    if (!GetIconInfo(info.hCursor, &icon))
+    // GetIconInfo allocates two GDI bitmaps. Keep only the coordinates.
+    if (hotspot.handle != info.hCursor)
     {
-        return;
+        ICONINFO icon{};
+        if (!GetIconInfo(info.hCursor, &icon))
+        {
+            return;
+        }
+        hotspot = {info.hCursor, static_cast<int>(icon.xHotspot), static_cast<int>(icon.yHotspot)};
+        if (icon.hbmMask)
+        {
+            DeleteObject(icon.hbmMask);
+        }
+        if (icon.hbmColor)
+        {
+            DeleteObject(icon.hbmColor);
+        }
     }
-    const int x = info.ptScreenPos.x - rect.x - static_cast<int>(icon.xHotspot);
-    const int y = info.ptScreenPos.y - rect.y - static_cast<int>(icon.yHotspot);
+    const int x = info.ptScreenPos.x - rect.x - hotspot.x;
+    const int y = info.ptScreenPos.y - rect.y - hotspot.y;
     DrawIconEx(target, x, y, info.hCursor, 0, 0, 0, nullptr, DI_NORMAL);
-    if (icon.hbmMask)
-    {
-        DeleteObject(icon.hbmMask);
-    }
-    if (icon.hbmColor)
-    {
-        DeleteObject(icon.hbmColor);
-    }
 }
 
 void CaptureLoop(GdiCapture* capture)
@@ -132,6 +144,9 @@ void CaptureLoop(GdiCapture* capture)
     int width = 0;
     int height = 0;
     bool failing = false;
+    ScreenRect rect;
+    CursorHotspot hotspot;
+    uint64_t nextRefresh = 0;
 
     const uint64_t interval = 1000000000ULL / static_cast<uint64_t>(capture->fps);
     uint64_t next = os_gettime_ns();
@@ -144,7 +159,14 @@ void CaptureLoop(GdiCapture* capture)
             memory = screen ? CreateCompatibleDC(screen) : nullptr;
         }
 
-        const ScreenRect rect = ReadScreenRect(capture->device);
+        // Refresh on recovery and every half second to catch resolution
+        // changes and handle reuse without querying the display every frame.
+        if (failing || next >= nextRefresh)
+        {
+            rect = ReadScreenRect(capture->device);
+            hotspot = {};
+            nextRefresh = next + 500000000ULL;
+        }
         if (memory && (rect.width != width || rect.height != height || !bitmap))
         {
             if (bitmap)
@@ -180,7 +202,7 @@ void CaptureLoop(GdiCapture* capture)
             }
             if (capture->cursor)
             {
-                DrawCursor(memory, rect);
+                DrawCursor(memory, rect, hotspot);
             }
             GdiFlush();
 
@@ -222,7 +244,8 @@ void CaptureLoop(GdiCapture* capture)
             }
         }
 
-        next += interval;
+        // Retry a stale desktop at most ten times per second.
+        next += failing && interval < 100000000ULL ? 100000000ULL : interval;
         const uint64_t now = os_gettime_ns();
         if (next > now)
         {

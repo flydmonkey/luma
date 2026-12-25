@@ -51,6 +51,10 @@ static bool ReadLine(HANDLE pipe, std::string& line)
 static SessionStatus Handle(const std::string& request)
 {
     const std::string op = JsonString(request, "op");
+    if (op == "preflight")
+    {
+        return ObsPreflight(ParseStartRequest(request));
+    }
     if (op == "start")
     {
         return ObsStart(ParseStartRequest(request));
@@ -65,11 +69,11 @@ static SessionStatus Handle(const std::string& request)
     }
     if (op == "stop")
     {
-        return ObsStop();
+        return ObsStop(true);
     }
     if (op == "status")
     {
-        return ObsStatus();
+        return ObsStatus(true);
     }
     if (op == "mute")
     {
@@ -125,9 +129,7 @@ static int RunSelfTest(const std::wstring& pathW, const std::string& captureMeth
     if (stopped.phase == 4 && !ObsWaitStop(120000))
     {
         fprintf(stderr, "stop timed out\n");
-        ObsJoinStop();
-        ObsShutdown();
-        return 13;
+        ExitProcess(ERROR_TIMEOUT);
     }
     stopped = ObsStatus();
     ObsJoinStop();
@@ -154,7 +156,7 @@ static int RunSelfTest(const std::wstring& pathW, const std::string& captureMeth
     return 0;
 }
 
-static int RunPipe()
+static int RunPipe(const std::wstring& pipeName)
 {
     std::string error;
     if (!ObsInit(error))
@@ -164,9 +166,9 @@ static int RunPipe()
     }
 
     HANDLE pipe = CreateNamedPipeW(
-        kPipeName,
+        pipeName.c_str(),
         PIPE_ACCESS_DUPLEX,
-        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
         1,
         64 * 1024,
         64 * 1024,
@@ -195,14 +197,15 @@ static int RunPipe()
         }
     }
 
-    if (ObsStatus().phase != 0)
-    {
-        ObsStop();
-        ObsWaitStop(120000);
-    }
-    ObsJoinStop();
     DisconnectNamedPipe(pipe);
     CloseHandle(pipe);
+    if (!ObsDrainForShutdown(120000))
+    {
+        // Only the recording worker owns teardown now. A stuck driver must
+        // never race a second obs_shutdown or a joinable thread destructor.
+        // The desktop's pending file marker remains for recovery.
+        ExitProcess(ERROR_TIMEOUT);
+    }
     ObsShutdown();
     return 0;
 }
@@ -230,7 +233,18 @@ int wmain(int argc, wchar_t** argv)
     }
     else
     {
-        code = RunPipe();
+        std::wstring pipeName(kPipeName);
+        if (argc == 3 && wcscmp(argv[1], L"--instance") == 0)
+        {
+            std::wstring id(argv[2]);
+            if (id.size() != 32 || id.find_first_not_of(L"0123456789abcdef") != std::wstring::npos)
+            {
+                CoUninitialize();
+                return ERROR_INVALID_PARAMETER;
+            }
+            pipeName += L"-" + id;
+        }
+        code = RunPipe(pipeName);
     }
 
     CoUninitialize();

@@ -15,11 +15,11 @@ public sealed class LanServerTests
     {
         var path = Path.Combine(Path.GetTempPath(), "luma-tests", Guid.NewGuid().ToString("N"), "settings.json");
         var store = new SettingsStore(path);
-        var settings = store.Load();
+        var settings = new AppSettings();
         Assert.Equal(12345, settings.Lan.Port);
         settings.Lan.Enabled = false;
         using var server = new LanServer(store, () => settings);
-        server.Start();
+        server.StartForTests();
         Assert.False(server.IsRunning);
         Assert.Equal(0, server.BoundPort);
         Assert.Empty(server.BoundUrls);
@@ -28,18 +28,19 @@ public sealed class LanServerTests
     [Fact]
     public void Occupied_port_is_reported_and_not_rebound()
     {
+        var port = FreePort();
         var listener = new HttpListener();
-        listener.Prefixes.Add("http://127.0.0.1:23457/");
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
         listener.Start();
         try
         {
             var path = Path.Combine(Path.GetTempPath(), "luma-tests", Guid.NewGuid().ToString("N"), "settings.json");
             var store = new SettingsStore(path);
-            var settings = store.Load();
+            var settings = new AppSettings();
             settings.Lan.Enabled = true;
-            settings.Lan.Port = 23457;
+            settings.Lan.Port = port;
             using var server = new LanServer(store, () => settings);
-            server.Start();
+            server.StartForTests();
             Assert.False(server.IsRunning);
             Assert.Contains("占用", server.LastError);
         }
@@ -53,41 +54,27 @@ public sealed class LanServerTests
     [Fact]
     public async Task Taken_lan_address_is_skipped_while_the_rest_keep_listening()
     {
-        var lanAddress = Dns.GetHostAddresses(Dns.GetHostName())
-            .FirstOrDefault(address => address.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(address));
-        if (lanAddress is null)
-        {
-            return;
-        }
-
-        const int port = 23461;
-        var taken = $"http://{lanAddress}:{port}/";
+        var port = FreePort();
+        var taken = $"http://127.0.0.2:{port}/";
         var blocker = new HttpListener();
         blocker.Prefixes.Add(taken);
-        try
-        {
-            blocker.Start();
-        }
-        catch (HttpListenerException)
-        {
-            blocker.Close();
-            return;
-        }
+        blocker.Start();
 
         try
         {
             var path = Path.Combine(Path.GetTempPath(), "luma-tests", Guid.NewGuid().ToString("N"), "settings.json");
             var store = new SettingsStore(path);
-            var settings = store.Load();
+            var settings = new AppSettings();
             settings.Lan.Enabled = true;
             settings.Lan.Port = port;
             using var server = new LanServer(store, () => settings);
-            server.Start();
+            server.StartForTests(includeSecondLoopback: true);
 
             Assert.True(server.IsRunning, server.LastError);
             Assert.Contains(taken.TrimEnd('/'), server.SkippedUrls);
             Assert.DoesNotContain(taken.TrimEnd('/'), server.BoundUrls);
-            using var client = new HttpClient();
+            Assert.Equal($"http://127.0.0.1:{port}", Assert.Single(server.BoundUrls));
+            using var client = new HttpClient(new HttpClientHandler { UseProxy = false });
             var health = await client.GetAsync($"http://127.0.0.1:{port}/openapi.json");
             Assert.Equal(HttpStatusCode.OK, health.StatusCode);
         }
@@ -113,7 +100,7 @@ public sealed class LanServerTests
         Directory.CreateDirectory(folder);
         var path = Path.Combine(folder, "settings.json");
         var store = new SettingsStore(path);
-        var settings = store.Load();
+        var settings = new AppSettings();
         settings.Lan.Enabled = true;
         settings.Lan.Port = FreePort();
         settings.SaveFolder = folder;
@@ -126,10 +113,10 @@ public sealed class LanServerTests
             return Task.FromResult(JsonSerializer.SerializeToElement(new { ok = false, error = reason }));
         };
         server.ListTargets = _ => new[] { new { id = "0", label = "Display 1", previewMissing = true } };
-        server.Start();
+        server.StartForTests(includeSecondLoopback: true);
         Assert.True(server.IsRunning, server.LastError);
 
-        using var client = new HttpClient();
+        using var client = new HttpClient(new HttpClientHandler { UseProxy = false });
         var response = await client.PostAsync($"http://127.0.0.1:{settings.Lan.Port}/api/v1/session/start", new StringContent("{}", Encoding.UTF8, "application/json"));
         var body = await response.Content.ReadAsStringAsync();
         Assert.True(body.TrimStart().StartsWith("{"), body);
@@ -147,12 +134,10 @@ public sealed class LanServerTests
                 : listed.RootElement.EnumerateObject().Select(p => p.Value).First(v => v.ValueKind == JsonValueKind.Array)[0];
             Assert.True(first.GetProperty("previewMissing").GetBoolean());
         }
-        var remote = server.BoundUrls.FirstOrDefault(url => url.Contains("://") && !url.Contains("127.0.0.1") && !url.Contains("localhost"));
-        if (remote is not null)
-        {
-            var page = await client.GetStringAsync(remote + "/");
-            Assert.Contains("Luma", page);
-        }
+        Assert.All(server.BoundUrls, url => Assert.True(IPAddress.IsLoopback(IPAddress.Parse(new Uri(url).Host))));
+        var secondary = $"http://127.0.0.2:{settings.Lan.Port}";
+        Assert.Contains(secondary, server.BoundUrls);
+        Assert.Contains("Luma", await client.GetStringAsync(secondary + "/"));
     }
 
     [Fact]
@@ -160,15 +145,15 @@ public sealed class LanServerTests
     {
         var path = Path.Combine(Path.GetTempPath(), "luma-tests", Guid.NewGuid().ToString("N"), "settings.json");
         var store = new SettingsStore(path);
-        var settings = store.Load();
+        var settings = new AppSettings();
         settings.Lan.Enabled = true;
         settings.Lan.Port = FreePort();
         settings.Lan.AccessKey = "";
         using var server = new LanServer(store, () => settings);
-        server.Start();
+        server.StartForTests();
         Assert.True(server.IsRunning, server.LastError);
 
-        using var client = new HttpClient();
+        using var client = new HttpClient(new HttpClientHandler { UseProxy = false });
         var url = $"http://127.0.0.1:{settings.Lan.Port}/app.js";
         using var first = await client.GetAsync(url);
         Assert.Equal(HttpStatusCode.OK, first.StatusCode);
@@ -183,6 +168,40 @@ public sealed class LanServerTests
     }
 
     [Fact]
+    public async Task Cancelling_a_queued_job_via_http_does_not_cancel_the_running_job()
+    {
+        var folder = Directory.CreateTempSubdirectory("luma-job-api-");
+        try
+        {
+            var settings = new AppSettings { SaveFolder = folder.FullName, Lan = new() { Enabled = true, Port = FreePort() } };
+            using var server = new LanServer(new SettingsStore(Path.Combine(folder.FullName, "settings.json")), () => settings);
+            var input = Path.Combine(folder.FullName, "clip.mp4");
+            File.WriteAllBytes(input, [1]);
+            var release = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            server.RunJob = (_, _, _, token, _) => release.Task.WaitAsync(token);
+            server.StartForTests();
+            using var client = new HttpClient(new HttpClientHandler { UseProxy = false })
+            {
+                BaseAddress = new Uri($"http://127.0.0.1:{settings.Lan.Port}/api/v1/")
+            };
+            var first = server.Jobs.Enqueue("trim", [input], (token, _) => release.Task.WaitAsync(token));
+            using var queued = await client.PostAsync("library/clip/compress", null);
+            queued.EnsureSuccessStatusCode();
+            using var response = JsonDocument.Parse(await queued.Content.ReadAsStringAsync());
+            var id = response.RootElement.GetProperty("data").GetProperty("jobId").GetString();
+            Assert.Contains("\"queued\"", await client.GetStringAsync($"jobs/{id}"));
+            using var busy = await client.DeleteAsync("library/clip?confirm=true");
+            Assert.Equal(HttpStatusCode.Conflict, busy.StatusCode);
+            using var cancel = await client.DeleteAsync($"jobs/{id}");
+            Assert.Contains("\"cancelled\"", await cancel.Content.ReadAsStringAsync());
+            Assert.True(File.Exists(input));
+            release.SetResult("output.mp4");
+            Assert.Equal("done", (await first.Completion.WaitAsync(TimeSpan.FromSeconds(5))).Status);
+        }
+        finally { folder.Delete(recursive: true); }
+    }
+
+    [Fact]
     public async Task Media_supports_byte_ranges()
     {
         var folder = Path.Combine(Path.GetTempPath(), "luma-tests", Guid.NewGuid().ToString("N"));
@@ -190,15 +209,15 @@ public sealed class LanServerTests
         var bytes = Enumerable.Range(0, 1000).Select(i => (byte)(i % 251)).ToArray();
         File.WriteAllBytes(Path.Combine(folder, "clip.mp4"), bytes);
         var store = new SettingsStore(Path.Combine(folder, "settings.json"));
-        var settings = store.Load();
+        var settings = new AppSettings();
         settings.Lan.Enabled = true;
         settings.Lan.Port = FreePort();
         settings.SaveFolder = folder;
         using var server = new LanServer(store, () => settings);
-        server.Start();
+        server.StartForTests();
         Assert.True(server.IsRunning, server.LastError);
 
-        using var client = new HttpClient();
+        using var client = new HttpClient(new HttpClientHandler { UseProxy = false });
         var url = $"http://127.0.0.1:{settings.Lan.Port}/media/clip";
 
         using var whole = await client.GetAsync(url);

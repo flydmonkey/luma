@@ -7,10 +7,14 @@
 
 #include "obs_session.h"
 #include "gdi_capture.h"
-#include "json_util.h"
+#include "obs_encoders.h"
+#include "obs_inputs.h"
+#include "m4a_output.h"
+#include "win_strings.h"
+#include "recording_health.h"
+#include "segment_guard.h"
 
 #include <obs.h>
-#include <obs-audio-controls.h>
 #include <util/base.h>
 
 #include <windows.h>
@@ -43,6 +47,8 @@ bool g_videoReady = false;
 int g_canvasW = 0;
 int g_canvasH = 0;
 int g_fps = 30;
+bool g_audioFile = false;
+std::vector<CompletedSegment> g_readySegments;
 
 obs_scene_t* g_scene = nullptr;
 obs_source_t* g_videoSource = nullptr;
@@ -56,10 +62,6 @@ obs_encoder_t* g_venc = nullptr;
 obs_encoder_t* g_aenc = nullptr;
 std::vector<obs_encoder_t*> g_trackEncoders;
 obs_output_t* g_output = nullptr;
-obs_volmeter_t* g_systemMeter = nullptr;
-obs_volmeter_t* g_micMeter = nullptr;
-std::atomic<float> g_systemPeak{-100.0f};
-std::atomic<float> g_micPeak{-100.0f};
 
 // Set before a requested stop so the output's own "stop" signal is not mistaken for a failure.
 std::atomic<bool> g_expectStop{false};
@@ -74,38 +76,6 @@ double g_pauseAccum = 0;
 ULONGLONG g_pauseTick = 0;
 
 std::ofstream g_log;
-
-std::string WideToUtf8(const wchar_t* wide)
-{
-    if (!wide || !wide[0])
-    {
-        return {};
-    }
-    const int n = WideCharToMultiByte(CP_UTF8, 0, wide, -1, nullptr, 0, nullptr, nullptr);
-    if (n <= 1)
-    {
-        return {};
-    }
-    std::string out(static_cast<size_t>(n - 1), 0);
-    WideCharToMultiByte(CP_UTF8, 0, wide, -1, out.data(), n, nullptr, nullptr);
-    return out;
-}
-
-std::wstring Utf8ToWide(const std::string& utf8)
-{
-    if (utf8.empty())
-    {
-        return {};
-    }
-    const int n = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, nullptr, 0);
-    if (n <= 1)
-    {
-        return {};
-    }
-    std::wstring out(static_cast<size_t>(n - 1), 0);
-    MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, out.data(), n);
-    return out;
-}
 
 std::string HostDirUtf8()
 {
@@ -155,62 +125,6 @@ void OpenLog()
 int Even(int value)
 {
     return value < 2 ? 2 : (value & ~1);
-}
-
-struct MonitorPick
-{
-    int wanted = 0;
-    int seen = 0;
-    bool found = false;
-    std::wstring device;
-};
-
-BOOL CALLBACK PickMonitor(HMONITOR monitor, HDC, LPRECT, LPARAM data)
-{
-    auto* pick = reinterpret_cast<MonitorPick*>(data);
-    if (pick->seen++ != pick->wanted)
-    {
-        return TRUE;
-    }
-
-    MONITORINFOEXW info{};
-    info.cbSize = sizeof(info);
-    if (GetMonitorInfoW(monitor, &info))
-    {
-        pick->device = info.szDevice;
-        pick->found = true;
-    }
-    return FALSE;
-}
-
-// Index must follow EnumDisplayMonitors, the order the app lists displays in.
-// EnumDisplayDevices also counts detached outputs, so index 0 can be a
-// \\.\DISPLAY1 with no screen while the real monitor is \\.\DISPLAY2.
-void GetMonitorSize(int index, int& width, int& height, std::string& monitorId)
-{
-    width = GetSystemMetrics(SM_CXSCREEN);
-    height = GetSystemMetrics(SM_CYSCREEN);
-    MonitorPick pick;
-    pick.wanted = index < 0 ? 0 : index;
-    EnumDisplayMonitors(nullptr, nullptr, PickMonitor, reinterpret_cast<LPARAM>(&pick));
-    if (!pick.found && pick.wanted != 0)
-    {
-        pick = {};
-        EnumDisplayMonitors(nullptr, nullptr, PickMonitor, reinterpret_cast<LPARAM>(&pick));
-    }
-    if (!pick.found)
-    {
-        return;
-    }
-
-    monitorId = WideToUtf8(pick.device.c_str());
-    DEVMODEW mode{};
-    mode.dmSize = sizeof(mode);
-    if (EnumDisplaySettingsW(pick.device.c_str(), ENUM_CURRENT_SETTINGS, &mode))
-    {
-        width = static_cast<int>(mode.dmPelsWidth);
-        height = static_cast<int>(mode.dmPelsHeight);
-    }
 }
 
 // duplicator-monitor-capture: 1 = DXGI, 2 = WGC. Luma adds GDI as a third way.
@@ -578,67 +492,112 @@ extern "C" static void OutputLostSignal(void*, calldata_t* params)
     }
 }
 
-extern "C" static void MeterUpdated(void* param, const float[MAX_AUDIO_CHANNELS], const float peak[MAX_AUDIO_CHANNELS], const float[MAX_AUDIO_CHANNELS])
+// The muxer can switch files while draining the encoder. Its callbacks run
+// on the output thread and must never wait for the graph lock (g_mutex).
+struct SegmentState
 {
-    float loudest = -100.0f;
-    for (int channel = 0; channel < MAX_AUDIO_CHANNELS; ++channel)
+    std::mutex mutex;
+    int keyframe = 0;
+    double firstSecond = 0;
+    std::string path;
+    std::vector<CompletedSegment> completed;
+} g_segment;
+
+extern "C" static void TrackKeyframe(obs_output_t* output, encoder_packet* packet, encoder_packet_time*, void*)
+{
+    if (packet->type == OBS_ENCODER_VIDEO && packet->keyframe)
     {
-        if (peak[channel] > loudest)
+        // libobs increments total_frames before it hands us the video packet.
+        std::lock_guard lock(g_segment.mutex);
+        g_segment.keyframe = std::max(0, obs_output_get_total_frames(output) - 1);
+    }
+}
+
+extern "C" static void FileChanged(void*, calldata_t* params)
+{
+    const char* next = calldata_string(params, "next_file");
+    if (!next || !*next)
+    {
+        return;
+    }
+    std::lock_guard lock(g_segment.mutex);
+    const auto samples = calldata_int(params, "audio_samples");
+    const double boundary = samples > 0 ? samples / 48000.0 : static_cast<double>(g_segment.keyframe) / g_fps;
+    if (boundary <= g_segment.firstSecond) return;
+    g_segment.completed.push_back({g_segment.path, boundary - g_segment.firstSecond});
+    g_segment.path = next;
+    std::replace(g_segment.path.begin(), g_segment.path.end(), '/', '\\');
+    // The signal follows the keyframe by several packets when audio is interleaved.
+    g_segment.firstSecond = boundary;
+}
+
+bool EmptyMuxTail(const std::string& path)
+{
+    const auto name = Utf8ToWide(path);
+    std::ifstream stream(name.c_str(), std::ios::binary | std::ios::ate);
+    const auto length = stream.tellg();
+    if (length < 0 || length > 8192) return false;
+    if (length == 0) return true;
+    uint8_t data[8192];
+    stream.seekg(0);
+    return stream.read(reinterpret_cast<char*>(data), length) && EmptyMuxHeader(data, static_cast<size_t>(length));
+}
+
+void RefreshSegmentLocked(bool final = false)
+{
+    g_status.segmentDurationSeconds = g_status.encodedDurationSeconds;
+    if (g_status.nativeSegments)
+    {
+        std::lock_guard lock(g_segment.mutex);
+        if (!g_audioFile && !g_segment.completed.empty() &&
+            g_status.encodedDurationSeconds - g_segment.firstSecond < 0.25)
         {
-            loudest = peak[channel];
+            // Keep a very recent switch private until enough frames arrive.
+            // Otherwise the desktop could have remuxed the preceding MOV already.
+            if (!final)
+            {
+                g_status.segmentDurationSeconds = std::max(0.0,
+                    g_status.encodedDurationSeconds - g_segment.firstSecond + g_segment.completed.back().durationSeconds);
+                return;
+            }
+            if (EmptyMuxTail(g_segment.path))
+            {
+                LogLine("ignoring empty muxer tail %s", g_segment.path.c_str());
+                g_status.encodedDurationSeconds = g_segment.firstSecond;
+                g_segment.firstSecond -= g_segment.completed.back().durationSeconds;
+                g_segment.path = g_segment.completed.back().path;
+                g_segment.completed.pop_back();
+            }
         }
+        g_status.outputPath = g_segment.path;
+        g_status.segmentDurationSeconds = std::max(0.0, g_status.encodedDurationSeconds - g_segment.firstSecond);
+        g_readySegments.insert(g_readySegments.end(), g_segment.completed.begin(), g_segment.completed.end());
+        g_segment.completed.clear();
     }
-    static_cast<std::atomic<float>*>(param)->store(loudest);
 }
 
-obs_volmeter_t* AttachMeter(obs_source_t* source, std::atomic<float>& peak)
+SessionStatus ReplyLocked(bool takeSegments)
 {
-    peak.store(-100.0f);
-    obs_volmeter_t* meter = obs_volmeter_create(OBS_FADER_LOG);
-    if (meter && obs_volmeter_attach_source(meter, source))
-    {
-        obs_volmeter_add_callback(meter, MeterUpdated, &peak);
-        return meter;
-    }
-    if (meter)
-    {
-        obs_volmeter_destroy(meter);
-    }
-    return nullptr;
-}
-
-void DetachMeter(obs_volmeter_t*& meter, std::atomic<float>& peak)
-{
-    if (meter)
-    {
-        obs_volmeter_remove_callback(meter, MeterUpdated, &peak);
-        obs_volmeter_destroy(meter);
-        meter = nullptr;
-    }
-    peak.store(-100.0f);
-}
-
-// -60 dB and quieter reads as silence; 0 dB is full scale.
-double MeterLevel(float db)
-{
-    if (db <= -60.0f)
-    {
-        return 0;
-    }
-    return db >= 0 ? 1 : (db + 60.0) / 60.0;
+    SessionStatus reply = g_status;
+    if (takeSegments) reply.completedSegments.swap(g_readySegments);
+    return reply;
 }
 
 void ReleaseGraph(bool drain = true)
 {
     StopPoster();
     StopStamp();
-    DetachMeter(g_systemMeter, g_systemPeak);
-    DetachMeter(g_micMeter, g_micPeak);
+    EndHealthMonitoring(g_status);
     if (g_output)
     {
         if (signal_handler_t* handler = obs_output_get_signal_handler(g_output))
         {
             signal_handler_disconnect(handler, "stop", OutputLostSignal, nullptr);
+            if (g_status.nativeSegments)
+            {
+                signal_handler_disconnect(handler, "file_changed", FileChanged, nullptr);
+                if (!g_audioFile) obs_output_remove_packet_callback(g_output, TrackKeyframe, nullptr);
+            }
         }
         if (obs_output_active(g_output))
         {
@@ -676,6 +635,9 @@ void ReleaseGraph(bool drain = true)
     obs_set_output_source(0, nullptr);
     if (g_scene)
     {
+        // The program canvas keeps its own scene reference (SCENE_REF).
+        // Detach it so the old inputs cannot survive into a new session.
+        obs_source_remove(obs_scene_get_source(g_scene));
         obs_scene_release(g_scene);
         g_scene = nullptr;
     }
@@ -694,6 +656,7 @@ void ReleaseGraph(bool drain = true)
         obs_source_release(g_mic);
         g_mic = nullptr;
     }
+    g_status.microphoneAvailable = false;
     for (obs_source_t* source : g_extra)
     {
         obs_source_release(source);
@@ -764,48 +727,6 @@ bool ResetVideoAudio(int canvasW, int canvasH, int outW, int outH, int fps, std:
     return true;
 }
 
-obs_source_t* CreateInput(const char* unversionedId, const char* name, obs_data_t* settings)
-{
-    const char* id = obs_get_latest_input_type_id(unversionedId);
-    if (!id || !id[0])
-    {
-        id = unversionedId;
-    }
-    LogLine("create source %s (%s)", id, name);
-    return obs_source_create(id, name, settings, nullptr);
-}
-
-void ApplyCommonEncoderSettings(obs_data_t* settings, const StartRequest& request, bool software)
-{
-    // Quality mode spends bits where the picture changes, so a still desktop stays small and motion stays sharp.
-    // x264 calls it CRF; NVENC, AMF and QSV call it CQP with a "cqp" value.
-    if (request.quality > 0)
-    {
-        obs_data_set_string(settings, "rate_control", software ? "CRF" : "CQP");
-        obs_data_set_int(settings, software ? "crf" : "cqp", request.quality);
-    }
-    else
-    {
-        obs_data_set_string(settings, "rate_control", "CBR");
-    }
-    obs_data_set_int(settings, "bitrate", request.bitrateKbps);
-    obs_data_set_int(settings, "max_bitrate", request.bitrateKbps);
-    obs_data_set_int(settings, "keyint_sec", 2);
-    obs_data_set_string(settings, "preset", software ? "veryfast" : "p5");
-    obs_data_set_string(settings, "profile", "high");
-    obs_data_set_string(settings, "tune", software ? "" : "hq");
-    obs_data_set_bool(settings, "psycho_aq", false);
-}
-
-obs_encoder_t* CreateVideoEncoderById(const char* id, const StartRequest& request)
-{
-    obs_data_t* settings = obs_data_create();
-    ApplyCommonEncoderSettings(settings, request, strcmp(id, "obs_x264") == 0);
-    obs_encoder_t* enc = obs_video_encoder_create(id, "luma-video", settings, nullptr);
-    obs_data_release(settings);
-    return enc;
-}
-
 void Warn(const std::string& text)
 {
     if (g_status.warning.empty())
@@ -851,111 +772,6 @@ void PlaceItem(obs_source_t* source, int canvasW, int canvasH, double nx, double
     obs_sceneitem_set_bounds_type(item, OBS_BOUNDS_SCALE_INNER);
     obs_sceneitem_set_bounds_alignment(item, OBS_ALIGN_CENTER);
     obs_sceneitem_set_bounds(item, &bounds);
-}
-
-std::string AsciiLower(std::string value)
-{
-    for (char& ch : value)
-    {
-        if (ch >= 'A' && ch <= 'Z')
-        {
-            ch = static_cast<char>(ch - 'A' + 'a');
-        }
-    }
-    return value;
-}
-
-bool EqualsIgnoreCase(const char* left, const std::string& right)
-{
-    return left && AsciiLower(left) == AsciiLower(right);
-}
-
-std::string CameraInstanceKey(const std::string& id)
-{
-    const std::string lower = AsciiLower(id);
-    const auto vid = lower.find("vid_");
-    if (vid == std::string::npos)
-    {
-        return {};
-    }
-    const auto end = lower.find("#{", vid);
-    return lower.substr(vid, end == std::string::npos ? std::string::npos : end - vid);
-}
-
-std::string ResolveCameraDeviceId(const std::string& requestedId, const std::string& requestedName)
-{
-    const char* typeId = obs_get_latest_input_type_id("dshow_input");
-    if (!typeId || !typeId[0])
-    {
-        typeId = "dshow_input";
-    }
-    obs_properties_t* props = obs_get_source_properties(typeId);
-    if (!props)
-    {
-        LogLine("camera device list unavailable");
-        return {};
-    }
-
-    obs_property_t* prop = obs_properties_get(props, "video_device_id");
-    const size_t count = prop ? obs_property_list_item_count(prop) : 0;
-    LogLine("camera devices %llu", static_cast<unsigned long long>(count));
-    const bool useDefault = requestedId.empty() || requestedId == "default";
-    const std::string wantedKey = CameraInstanceKey(requestedId);
-    std::string name = requestedName;
-    if (name.empty() && requestedId.find('\\') == std::string::npos && requestedId.find("vid_") == std::string::npos)
-    {
-        name = requestedId;
-    }
-
-    std::string first;
-    std::string byValue;
-    std::string byKey;
-    std::string byName;
-    for (size_t i = 0; i < count; i++)
-    {
-        if (obs_property_list_item_disabled(prop, i))
-        {
-            continue;
-        }
-        const char* itemName = obs_property_list_item_name(prop, i);
-        const char* itemValue = obs_property_list_item_string(prop, i);
-        if (!itemValue || !itemValue[0])
-        {
-            continue;
-        }
-        if (first.empty())
-        {
-            first = itemValue;
-        }
-        if (!useDefault && EqualsIgnoreCase(itemValue, requestedId))
-        {
-            byValue = itemValue;
-            break;
-        }
-        if (byKey.empty() && !wantedKey.empty() && CameraInstanceKey(itemValue) == wantedKey)
-        {
-            byKey = itemValue;
-        }
-        if (byName.empty() && !useDefault && !name.empty() && EqualsIgnoreCase(itemName, name))
-        {
-            byName = itemValue;
-        }
-    }
-    obs_properties_destroy(props);
-
-    if (!byValue.empty())
-    {
-        return byValue;
-    }
-    if (!byKey.empty())
-    {
-        return byKey;
-    }
-    if (!byName.empty())
-    {
-        return byName;
-    }
-    return useDefault ? first : std::string{};
 }
 
 obs_source_t* MakeText(const char* name, const char* text)
@@ -1166,6 +982,12 @@ void RefreshDurationLocked()
     {
         return;
     }
+    if (g_audioFile)
+    {
+        g_status.encodedDurationSeconds = M4aDuration();
+        RefreshSegmentLocked();
+        return;
+    }
     const double active = ActiveSecondsLocked();
     if (g_output)
     {
@@ -1195,6 +1017,7 @@ void RefreshDurationLocked()
     {
         g_status.encodedDurationSeconds = active;
     }
+    RefreshSegmentLocked();
 }
 
 SessionStatus Fail(const std::string& error)
@@ -1216,9 +1039,8 @@ struct OutputStopSignal
 struct StopWatchdog
 {
     obs_output_t* output = nullptr;
-    volatile LONG stopReturned = 0;
-    volatile LONG forceRequested = 0;
-    volatile LONG refs = 0;
+    HANDLE stopReturned = nullptr;
+    bool forceRequested = false;
 };
 
 extern "C" static void OutputStopped(void* data, calldata_t* params)
@@ -1252,32 +1074,17 @@ bool WaitForOutputStop(obs_output_t* output, HANDLE event, DWORD timeoutMs)
     return !obs_output_active(output) || (event && WaitForSingleObject(event, 0) == WAIT_OBJECT_0);
 }
 
-void ReleaseStopWatchdog(StopWatchdog* watchdog)
-{
-    if (watchdog && InterlockedDecrement(&watchdog->refs) == 0)
-    {
-        obs_output_release(watchdog->output);
-        delete watchdog;
-    }
-}
-
 DWORD WINAPI ForceStopWatchdog(LPVOID data)
 {
     auto* watchdog = static_cast<StopWatchdog*>(data);
-    for (int i = 0; i < 150; ++i)
+    if (WaitForSingleObject(watchdog->stopReturned, 15000) != WAIT_TIMEOUT)
     {
-        if (InterlockedCompareExchange(&watchdog->stopReturned, 0, 0) != 0)
-        {
-            ReleaseStopWatchdog(watchdog);
-            return 0;
-        }
-        Sleep(100);
+        return 0;
     }
     LogLine("stop watchdog: obs_output_stop blocked for 15s; requesting force stop");
-    InterlockedExchange(&watchdog->forceRequested, 1);
+    watchdog->forceRequested = true;
     obs_output_force_stop(watchdog->output);
     LogLine("stop watchdog: force stop call returned");
-    ReleaseStopWatchdog(watchdog);
     return 0;
 }
 
@@ -1295,35 +1102,31 @@ bool DrainOutput(obs_output_t* output, bool* forced)
         LogLine("stop signal event unavailable; falling back to active polling");
     }
 
-    auto* watchdog = new StopWatchdog();
-    watchdog->output = obs_output_get_ref(output);
-    watchdog->refs = 2;
-    const HANDLE thread = CreateThread(nullptr, 0, ForceStopWatchdog, watchdog, 0, nullptr);
+    StopWatchdog watchdog{output, CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    const HANDLE thread = watchdog.stopReturned
+        ? CreateThread(nullptr, 0, ForceStopWatchdog, &watchdog, 0, nullptr) : nullptr;
     if (!thread)
     {
         LogLine("stop watchdog: failed to create thread (%lu)", GetLastError());
-        ReleaseStopWatchdog(watchdog);
-        ReleaseStopWatchdog(watchdog);
-        watchdog = nullptr;
-    }
-    else
-    {
-        CloseHandle(thread);
     }
 
     const ULONGLONG started = GetTickCount64();
     LogLine("stop: calling obs_output_stop");
     obs_output_stop(output);
     LogLine("stop: obs_output_stop returned after %llu ms", static_cast<unsigned long long>(GetTickCount64() - started));
-    if (watchdog)
+    if (thread)
     {
-        if (InterlockedCompareExchange(&watchdog->forceRequested, 0, 0) != 0 && forced)
+        // A force-stop already in progress may still use the output. Join it
+        // before disconnecting callbacks or releasing any part of the graph.
+        SetEvent(watchdog.stopReturned);
+        WaitForSingleObject(thread, INFINITE);
+        CloseHandle(thread);
+        if (watchdog.forceRequested && forced)
         {
             *forced = true;
         }
-        InterlockedExchange(&watchdog->stopReturned, 1);
-        ReleaseStopWatchdog(watchdog);
     }
+    if (watchdog.stopReturned) CloseHandle(watchdog.stopReturned);
 
     bool stopped = WaitForOutputStop(output, signal.event, 45000);
     if (!stopped)
@@ -1375,7 +1178,11 @@ void FinishStop()
     }
 
     std::lock_guard lock(g_mutex);
-    if (g_output && g_fps > 0)
+    if (g_audioFile)
+    {
+        g_status.encodedDurationSeconds = M4aDuration();
+    }
+    else if (g_output && g_fps > 0)
     {
         const int frames = obs_output_get_total_frames(g_output);
         if (frames > 0)
@@ -1383,11 +1190,14 @@ void FinishStop()
             g_status.encodedDurationSeconds = static_cast<double>(frames) / static_cast<double>(g_fps);
         }
     }
+    RefreshSegmentLocked(true);
     if (g_output && obs_output_active(g_output))
     {
         forced = true;
     }
     ReleaseGraph(false);
+    // Do not reset libobs' video device while the previous scene is being destroyed.
+    obs_wait_for_destroy_queue();
     g_startTick = 0;
     g_pauseTick = 0;
     g_status.phase = 0;
@@ -1412,58 +1222,6 @@ void FinishStop()
             g_status.encodedDurationSeconds, forced ? "true" : "false", g_status.outputPath.c_str());
     }
     g_stopRunning.store(false);
-}
-
-bool EncoderRegistered(const char* wanted)
-{
-    const char* id = nullptr;
-    for (size_t index = 0; obs_enum_encoder_types(index, &id); ++index)
-    {
-        if (!id || strcmp(id, wanted) != 0)
-        {
-            continue;
-        }
-        const uint32_t caps = obs_get_encoder_caps(id);
-        const char* codec = obs_get_encoder_codec(id);
-        return obs_get_encoder_type(id) == OBS_ENCODER_VIDEO
-            && codec
-            && strcmp(codec, "h264") == 0
-            && (caps & (OBS_ENCODER_CAP_DEPRECATED | OBS_ENCODER_CAP_INTERNAL)) == 0;
-    }
-    return false;
-}
-
-std::string EncoderUnavailableReason(const char* wanted)
-{
-    if (strcmp(wanted, "obs_qsv11") == 0)
-    {
-        return "OBS encoder id obs_qsv11 is deprecated; use obs_qsv11_v2";
-    }
-    if (strncmp(wanted, "obs_qsv11", 9) == 0)
-    {
-        return "Intel QSV H.264 was not registered; verify an enabled Intel GPU and its media driver";
-    }
-    if (strcmp(wanted, "jim_nvenc") == 0 || strcmp(wanted, "ffmpeg_nvenc") == 0)
-    {
-        HMODULE nvenc = LoadLibraryA("nvEncodeAPI64.dll");
-        if (!nvenc)
-        {
-            return "NVIDIA NVENC driver API nvEncodeAPI64.dll is unavailable";
-        }
-        FreeLibrary(nvenc);
-        return "NVIDIA driver API loaded but OBS registered no compatible H.264 NVENC encoder";
-    }
-    if (strcmp(wanted, "h264_texture_amf") == 0)
-    {
-        HMODULE amf = LoadLibraryA("amfrt64.dll");
-        if (!amf)
-        {
-            return "AMD AMF driver runtime amfrt64.dll is unavailable";
-        }
-        FreeLibrary(amf);
-        return "AMD AMF runtime loaded but OBS registered no compatible H.264 AMF encoder";
-    }
-    return std::string("OBS encoder ") + wanted + " was not registered for H.264 on this system";
 }
 
 void LogHardwareEncoders()
@@ -1533,6 +1291,7 @@ bool ObsInit(std::string& error)
     obs_log_loaded_modules();
     obs_post_load_modules();
     RegisterGdiDisplayCapture();
+    RegisterM4aOutput();
     LogHardwareEncoders();
 
     g_ready = true;
@@ -1543,6 +1302,7 @@ bool ObsInit(std::string& error)
 
 void ObsShutdown()
 {
+    ObsJoinStop();
     std::lock_guard lock(g_mutex);
     ReleaseGraph();
     if (g_ready)
@@ -1574,6 +1334,35 @@ bool ObsReady()
     return g_ready;
 }
 
+SessionStatus ObsPreflight(const StartRequest& request)
+{
+    std::lock_guard lock(g_mutex);
+    SessionStatus result;
+    if (!g_ready || g_output || g_status.phase != 0)
+    {
+        result.ok = false;
+        result.error = g_ready ? "录制中无法进行预检。" : "libobs 尚未初始化。";
+        return result;
+    }
+
+    const auto layout = ResolveCaptureLayout(request);
+    ProbeInputs(request, layout, result);
+    if (IsAudioFile(request))
+    {
+        ProbeEncoders(request, result);
+        return result;
+    }
+    if (!ResetVideoAudio(layout.canvasW, layout.canvasH, layout.encW, layout.encH, request.fps, result.error))
+    {
+        result.ok = false;
+        return result;
+    }
+    result.width = video_output_get_width(obs_get_video());
+    result.height = video_output_get_height(obs_get_video());
+    ProbeEncoders(request, result);
+    return result;
+}
+
 SessionStatus ObsStart(const StartRequest& request)
 {
     std::lock_guard lock(g_mutex);
@@ -1596,6 +1385,8 @@ SessionStatus ObsStart(const StartRequest& request)
     ReleaseGraph();
     g_status = {};
     g_status.ok = true;
+    g_readySegments.clear();
+    g_audioFile = IsAudioFile(request);
     g_pauseAccum = 0;
     g_pauseTick = 0;
     g_expectStop.store(false);
@@ -1612,7 +1403,13 @@ SessionStatus ObsStart(const StartRequest& request)
     // installer ships without ffmpeg.exe.
     std::string livePath = request.outputPath;
     const bool hybridMp4 = HasContainerExtension(livePath, ".mp4");
-    if (HasContainerExtension(livePath, ".mov"))
+    const auto slash = livePath.find_last_of("/\\");
+    const bool mov = HasContainerExtension(livePath, ".mov");
+    const bool flv = HasContainerExtension(livePath, ".flv");
+    const bool nativeSegments = (hybridMp4 || g_audioFile || mov || flv || HasContainerExtension(livePath, ".mkv"))
+        && slash != std::string::npos
+        && (request.segmentMinutes > 0 || request.segmentMaxMegabytes > 0);
+    if (mov)
     {
         livePath += ".partial.mkv";
     }
@@ -1623,37 +1420,9 @@ SessionStatus ObsStart(const StartRequest& request)
         CreateDirectoryW(dir.c_str(), nullptr);
     }
 
-    int monitorW = 1920;
-    int monitorH = 1080;
-    std::string monitorId;
-    GetMonitorSize(request.monitorIndex, monitorW, monitorH, monitorId);
-
-    int canvasW = monitorW;
-    int canvasH = monitorH;
-    if (request.mode == "Region" && request.cropWidth > 0 && request.cropHeight > 0)
-    {
-        canvasW = request.cropWidth;
-        canvasH = request.cropHeight;
-    }
-    if (request.mode == "AudioOnly")
-    {
-        canvasW = 1280;
-        canvasH = 720;
-    }
-
-    int encW = request.width > 0 ? request.width : canvasW;
-    int encH = request.height > 0 ? request.height : canvasH;
-    if (encW > canvasW)
-    {
-        encW = canvasW;
-    }
-    if (encH > canvasH)
-    {
-        encH = canvasH;
-    }
-
+    const auto layout = ResolveCaptureLayout(request);
     std::string error;
-    if (!ResetVideoAudio(canvasW, canvasH, encW, encH, request.fps, error))
+    if (!g_audioFile && !ResetVideoAudio(layout.canvasW, layout.canvasH, layout.encW, layout.encH, request.fps, error))
     {
         return Fail(error);
     }
@@ -1665,11 +1434,11 @@ SessionStatus ObsStart(const StartRequest& request)
     }
 
     const std::string mode = request.mode.empty() ? "Display" : request.mode;
-    if (mode == "AudioOnly")
+    if (mode == "AudioOnly" && !g_audioFile)
     {
         obs_data_t* color = obs_data_create();
-        obs_data_set_int(color, "width", canvasW);
-        obs_data_set_int(color, "height", canvasH);
+        obs_data_set_int(color, "width", layout.canvasW);
+        obs_data_set_int(color, "height", layout.canvasH);
         obs_data_set_int(color, "color", 0xFF101010);
         g_videoSource = CreateInput("color_source", "luma-color", color);
         obs_data_release(color);
@@ -1693,13 +1462,13 @@ SessionStatus ObsStart(const StartRequest& request)
         g_videoSource = CreateInput("window_capture", "luma-video", settings);
         obs_data_release(settings);
     }
-    else
+    else if (!g_audioFile)
     {
         const int method = ChooseDisplayCaptureMethod(request.captureMethod);
         obs_data_t* settings = obs_data_create();
         if (method == kCaptureGdi)
         {
-            obs_data_set_string(settings, "device", monitorId.c_str());
+            obs_data_set_string(settings, "device", layout.monitorId.c_str());
             obs_data_set_int(settings, "fps", request.fps);
             obs_data_set_bool(settings, "capture_cursor", request.showCursor);
             g_videoSource = CreateInput(kGdiDisplayCaptureId, "luma-display", settings);
@@ -1707,9 +1476,9 @@ SessionStatus ObsStart(const StartRequest& request)
         else
         {
             obs_data_set_int(settings, "monitor", request.monitorIndex);
-            if (!monitorId.empty())
+            if (!layout.monitorId.empty())
             {
-                obs_data_set_string(settings, "monitor_id", monitorId.c_str());
+                obs_data_set_string(settings, "monitor_id", layout.monitorId.c_str());
             }
             obs_data_set_bool(settings, "capture_cursor", request.showCursor);
             obs_data_set_int(settings, "method", method);
@@ -1723,20 +1492,20 @@ SessionStatus ObsStart(const StartRequest& request)
         }
     }
 
-    if (!g_videoSource)
+    if (!g_audioFile && !g_videoSource)
     {
         return Fail("无法创建采集源。");
     }
 
-    obs_sceneitem_t* item = obs_scene_add(g_scene, g_videoSource);
-    FitItem(item, canvasW, canvasH);
+    obs_sceneitem_t* item = g_videoSource ? obs_scene_add(g_scene, g_videoSource) : nullptr;
+    if (item) FitItem(item, layout.canvasW, layout.canvasH);
     if (mode == "Region" && request.cropWidth > 0 && request.cropHeight > 0 && item)
     {
         obs_sceneitem_crop crop{};
         crop.left = request.cropX;
         crop.top = request.cropY;
-        crop.right = (monitorW - request.cropX - request.cropWidth);
-        crop.bottom = (monitorH - request.cropY - request.cropHeight);
+        crop.right = (layout.monitorW - request.cropX - request.cropWidth);
+        crop.bottom = (layout.monitorH - request.cropY - request.cropHeight);
         if (crop.right < 0)
         {
             crop.right = 0;
@@ -1758,7 +1527,6 @@ SessionStatus ObsStart(const StartRequest& request)
         {
             obs_source_set_volume(g_systemAudio, static_cast<float>(std::clamp(request.systemVolume, 0.0, 2.0)));
             obs_scene_add(g_scene, g_systemAudio);
-            g_systemMeter = AttachMeter(g_systemAudio, g_systemPeak);
         }
         else
         {
@@ -1774,6 +1542,7 @@ SessionStatus ObsStart(const StartRequest& request)
         obs_data_release(settings);
         if (g_mic)
         {
+            obs_source_set_muted(g_mic, request.micMuted);
             obs_source_set_volume(g_mic, static_cast<float>(std::clamp(request.micVolume, 0.0, 2.0)));
             if (request.noiseSuppression)
             {
@@ -1796,7 +1565,6 @@ SessionStatus ObsStart(const StartRequest& request)
                 }
             }
             obs_scene_add(g_scene, g_mic);
-            g_micMeter = AttachMeter(g_mic, g_micPeak);
         }
         else if (g_status.warning.empty())
         {
@@ -1822,7 +1590,7 @@ SessionStatus ObsStart(const StartRequest& request)
         }
     }
 
-    AddOverlays(request, canvasW, canvasH);
+    if (!g_audioFile) AddOverlays(request, layout.canvasW, layout.canvasH);
 
     // Track 1 keeps the mix every player expects; tracks 2 and 3 carry system sound and the microphone alone for editing.
     const bool splitTracks = request.separateTracks && g_systemAudio && g_mic && mode != "AudioOnly";
@@ -1841,28 +1609,8 @@ SessionStatus ObsStart(const StartRequest& request)
 
     std::string encoderId;
     bool usedHardware = false;
-    std::vector<const char*> encoderIds;
     std::string hardwareFailure;
-    if (request.hardware)
-    {
-        const char* hardwareIds[] = {"h264_texture_amf", "jim_nvenc", "ffmpeg_nvenc", "obs_qsv11_v2"};
-        for (const char* id : hardwareIds)
-        {
-            if (EncoderRegistered(id))
-            {
-                encoderIds.push_back(id);
-            }
-            else
-            {
-                if (!hardwareFailure.empty())
-                {
-                    hardwareFailure += " ";
-                }
-                hardwareFailure += std::string(id) + ": " + EncoderUnavailableReason(id);
-            }
-        }
-    }
-    encoderIds.push_back("obs_x264");
+    const auto encoderIds = g_audioFile ? std::vector<const char*>{""} : EncoderCandidates(request.hardware, &hardwareFailure);
 
     auto tryStart = [&](const char* id) -> bool {
         if (g_venc)
@@ -1901,35 +1649,26 @@ SessionStatus ObsStart(const StartRequest& request)
         }
         else
         {
-            encoderId = "aac";
+            encoderId = "ffmpeg_aac";
             usedHardware = false;
         }
 
-        obs_data_t* aac = obs_data_create();
-        obs_data_set_int(aac, "bitrate", 160);
-        g_aenc = obs_audio_encoder_create("ffmpeg_aac", "luma-audio", aac, 0, nullptr);
-        obs_data_release(aac);
+        g_aenc = CreateAacEncoder(0);
         if (!g_aenc)
         {
             error = "无法创建 AAC 编码器。";
             return false;
         }
-        obs_encoder_set_audio(g_aenc, obs_get_audio());
         if (splitTracks)
         {
-            const char* names[] = {"luma-audio-system", "luma-audio-mic"};
             for (size_t track = 1; track <= 2; ++track)
             {
-                obs_data_t* trackSettings = obs_data_create();
-                obs_data_set_int(trackSettings, "bitrate", 160);
-                obs_encoder_t* encoder = obs_audio_encoder_create("ffmpeg_aac", names[track - 1], trackSettings, track, nullptr);
-                obs_data_release(trackSettings);
+                obs_encoder_t* encoder = CreateAacEncoder(track);
                 if (!encoder)
                 {
                     error = "无法创建 AAC 编码器。";
                     return false;
                 }
-                obs_encoder_set_audio(encoder, obs_get_audio());
                 g_trackEncoders.push_back(encoder);
             }
         }
@@ -1937,11 +1676,20 @@ SessionStatus ObsStart(const StartRequest& request)
         obs_data_t* mux = obs_data_create();
         obs_data_set_string(mux, "path", livePath.c_str());
         obs_data_set_string(mux, "directory", "");
-        g_output = obs_output_create(hybridMp4 ? "mp4_output" : "ffmpeg_muxer", "luma-file", mux, nullptr);
-        if (!g_output)
+        if (nativeSegments)
         {
-            g_output = obs_output_create(hybridMp4 ? "ffmpeg_muxer" : "mp4_output", "luma-file", mux, nullptr);
+            obs_data_set_bool(mux, "split_file", true);
+            obs_data_set_int(mux, "max_time_sec", 60LL * request.segmentMinutes);
+            obs_data_set_int(mux, "max_size_mb", request.segmentMaxMegabytes);
+            obs_data_set_string(mux, "directory", livePath.substr(0, slash).c_str());
+            obs_data_set_string(mux, "format", "Luma-%CCYY%MM%DD-%hh%mm%ss");
+            obs_data_set_string(mux, "extension", hybridMp4 ? "mp4" : flv ? "flv" : mov ? "mov.partial.mkv" : "mkv");
+            obs_data_set_bool(mux, "allow_overwrite", false);
         }
+        const char* outputType = g_audioFile ? M4aOutputId : hybridMp4 ? "mp4_output" : "ffmpeg_muxer";
+        g_output = obs_output_create(outputType, "luma-file", mux, nullptr);
+        if (!g_output && hybridMp4)
+            g_output = obs_output_create("ffmpeg_muxer", "luma-file", mux, nullptr);
         obs_data_release(mux);
         if (!g_output)
         {
@@ -2013,6 +1761,16 @@ SessionStatus ObsStart(const StartRequest& request)
     if (signal_handler_t* handler = obs_output_get_signal_handler(g_output))
     {
         signal_handler_connect(handler, "stop", OutputLostSignal, nullptr);
+        if (nativeSegments)
+        {
+            g_segment.keyframe = 0;
+            g_segment.firstSecond = 0;
+            g_segment.completed.clear();
+            g_segment.path = livePath;
+            if (!g_audioFile) obs_output_add_packet_callback(g_output, TrackKeyframe, nullptr);
+            signal_handler_connect(handler, "file_changed", FileChanged, nullptr);
+            g_status.nativeSegments = true;
+        }
     }
 
     if (request.mode != "AudioOnly")
@@ -2025,14 +1783,16 @@ SessionStatus ObsStart(const StartRequest& request)
     g_skippedAtStart = video_output_get_skipped_frames(obs_get_video());
     g_status.ok = true;
     g_status.phase = 2;
+    g_status.microphoneAvailable = g_mic != nullptr;
     g_status.encoderName = encoderId;
     const char* displayName = obs_encoder_get_display_name(encoderId.c_str());
     g_status.usedHardware = usedHardware && encoderId != "obs_x264";
-    g_status.width = encW;
-    g_status.height = encH;
-    g_status.effectiveFps = request.fps;
+    g_status.width = g_audioFile ? 0 : video_output_get_width(obs_get_video());
+    g_status.height = g_audioFile ? 0 : video_output_get_height(obs_get_video());
+    g_status.effectiveFps = g_audioFile ? 0 : request.fps;
     g_status.outputPath = livePath;
     g_status.encodedDurationSeconds = 0;
+    BeginHealthMonitoring(mode != "AudioOnly", g_systemAudio, g_mic);
     LogLine("recording started encoder=%s display=%s hardware=%s path=%s",
         encoderId.c_str(),
         displayName && displayName[0] ? displayName : encoderId.c_str(),
@@ -2057,13 +1817,18 @@ SessionStatus ObsPause(bool pause)
         g_status.error = "当前没有正在进行的录制。";
         return g_status;
     }
-    if (!obs_output_can_pause(g_output))
+    if (!g_audioFile && !obs_output_can_pause(g_output))
     {
         g_status.ok = false;
         g_status.error = "当前输出不支持暂停。";
         return g_status;
     }
-    if (!obs_output_pause(g_output, pause))
+    // libobs' encoded pause API requires a video clock. AAC uses its own sample clock.
+    if (g_audioFile)
+    {
+        PauseM4a(pause);
+    }
+    else if (!obs_output_pause(g_output, pause))
     {
         g_status.ok = false;
         g_status.error = pause ? "暂停失败。" : "恢复失败。";
@@ -2086,6 +1851,7 @@ SessionStatus ObsPause(bool pause)
     g_status.ok = true;
     g_status.error.clear();
     RefreshDurationLocked();
+    PauseHealthMonitoring(g_status, pause);
     return g_status;
 }
 
@@ -2101,17 +1867,19 @@ SessionStatus ObsMute(bool muted)
     }
     if (!g_mic)
     {
-        g_status.ok = true;
-        g_status.warning = "当前没有麦克风轨道。";
-        return g_status;
+        SessionStatus denied = g_status;
+        denied.ok = false;
+        denied.error = "当前没有麦克风轨道。";
+        return denied;
     }
     obs_source_set_muted(g_mic, muted);
+    UpdateAudioHealth(g_status);
     g_status.ok = true;
     g_status.error.clear();
     return g_status;
 }
 
-SessionStatus ObsStop()
+SessionStatus ObsStop(bool takeSegments)
 {
     bool spawn = false;
     SessionStatus snapshot;
@@ -2120,7 +1888,7 @@ SessionStatus ObsStop()
         if (g_status.phase == 4)
         {
             g_status.ok = true;
-            return g_status;
+            return ReplyLocked(takeSegments);
         }
         if (!g_output)
         {
@@ -2133,12 +1901,13 @@ SessionStatus ObsStop()
         RefreshDurationLocked();
         g_expectStop.store(true);
         g_status.phase = 4;
+        PauseHealthMonitoring(g_status, true);
         g_status.ok = true;
         g_status.error.clear();
         g_status.stopForced = false;
         g_status.warning = "正在结束 OBS 输出并校验文件…";
         spawn = !g_stopRunning.exchange(true);
-        snapshot = g_status;
+        snapshot = ReplyLocked(takeSegments);
     }
     if (spawn)
     {
@@ -2153,41 +1922,36 @@ SessionStatus ObsStop()
 
 bool ObsWaitStop(unsigned long timeoutMs)
 {
-    const ULONGLONG started = GetTickCount64();
-    while (GetTickCount64() - started < timeoutMs)
+    // The worker may hold g_mutex while a driver blocks. Waiting for the
+    // thread itself keeps the disconnect timeout independent of that lock.
+    return !g_stopThread.joinable()
+        || WaitForSingleObject(g_stopThread.native_handle(), timeoutMs) == WAIT_OBJECT_0;
+}
+
+bool ObsDrainForShutdown(unsigned long timeoutMs)
+{
+    if (!g_stopRunning.load() && ObsStatus().phase != 0)
     {
-        if (ObsStatus().phase != 4)
-        {
-            return ObsStatus().ok;
-        }
-        Sleep(100);
+        ObsStop();
     }
-    return false;
+    return ObsWaitStop(timeoutMs);
 }
 
 void ObsJoinStop()
 {
-    if (g_stopRunning.load())
-    {
-        if (g_stopThread.joinable())
-        {
-            g_stopThread.detach();
-        }
-        return;
-    }
     if (g_stopThread.joinable())
     {
         g_stopThread.join();
     }
 }
 
-SessionStatus ObsStatus()
+SessionStatus ObsStatus(bool takeSegments)
 {
     std::lock_guard lock(g_mutex);
     if (g_status.phase == 4)
     {
         g_status.ok = true;
-        return g_status;
+        return ReplyLocked(takeSegments);
     }
     RefreshDurationLocked();
     if (g_status.phase != 0)
@@ -2210,10 +1974,9 @@ SessionStatus ObsStatus()
     }
     if (g_status.phase == 2 || g_status.phase == 3)
     {
-        g_status.systemLevel = g_systemMeter ? MeterLevel(g_systemPeak.load()) : 0;
-        g_status.micLevel = g_micMeter ? MeterLevel(g_micPeak.load()) : 0;
+        UpdateRecordingHealth(g_status, g_fps);
     }
-    return g_status;
+    return ReplyLocked(takeSegments);
 }
 
 SessionStatus ObsVolume(double system, double mic)
@@ -2227,75 +1990,7 @@ SessionStatus ObsVolume(double system, double mic)
     {
         obs_source_set_volume(g_mic, static_cast<float>(std::clamp(mic, 0.0, 2.0)));
     }
+    UpdateAudioHealth(g_status);
     g_status.ok = true;
     return g_status;
-}
-
-std::string StatusToJson(const SessionStatus& status)
-{
-    std::ostringstream oss;
-    oss << "{\"ok\":" << (status.ok ? "true" : "false")
-        << ",\"phase\":" << status.phase
-        << ",\"encoderName\":\"" << JsonEscape(status.encoderName) << "\""
-        << ",\"usedHardware\":" << (status.usedHardware ? "true" : "false")
-        << ",\"width\":" << status.width
-        << ",\"height\":" << status.height
-        << ",\"effectiveFps\":" << status.effectiveFps
-        << ",\"skippedFrames\":" << status.skippedFrames
-        << ",\"encodedDurationSeconds\":" << status.encodedDurationSeconds
-        << ",\"outputPath\":\"" << JsonEscape(status.outputPath) << "\""
-        << ",\"error\":\"" << JsonEscape(status.error) << "\""
-        << ",\"warning\":\"" << JsonEscape(status.warning) << "\""
-        << ",\"stopForced\":" << (status.stopForced ? "true" : "false")
-        << ",\"outputLost\":" << (status.outputLost ? "true" : "false")
-        << ",\"lostReason\":\"" << JsonEscape(status.lostReason) << "\""
-        << ",\"systemLevel\":" << status.systemLevel
-        << ",\"micLevel\":" << status.micLevel << "}";
-    return oss.str();
-}
-
-StartRequest ParseStartRequest(const std::string& json)
-{
-    StartRequest request;
-    request.outputPath = JsonString(json, "outputPath");
-    request.posterPath = JsonString(json, "posterPath");
-    request.mode = JsonString(json, "mode", "Display");
-    request.monitorIndex = static_cast<int>(JsonInt(json, "monitorIndex", 0));
-    request.windowId = JsonString(json, "windowId");
-    request.cropX = static_cast<int>(JsonInt(json, "cropX", 0));
-    request.cropY = static_cast<int>(JsonInt(json, "cropY", 0));
-    request.cropWidth = static_cast<int>(JsonInt(json, "cropWidth", 0));
-    request.cropHeight = static_cast<int>(JsonInt(json, "cropHeight", 0));
-    request.width = static_cast<int>(JsonInt(json, "width", 1920));
-    request.height = static_cast<int>(JsonInt(json, "height", 1080));
-    request.fps = static_cast<int>(JsonInt(json, "fps", 30));
-    request.bitrateKbps = static_cast<int>(JsonInt(json, "bitrateKbps", 8000));
-    request.quality = static_cast<int>(JsonInt(json, "quality", 0));
-    request.hardware = JsonBool(json, "hardware", true);
-    request.systemAudio = JsonBool(json, "systemAudio", true);
-    request.microphone = JsonBool(json, "microphone", false);
-    request.micId = JsonString(json, "micId");
-    request.systemVolume = JsonDouble(json, "systemVolume", 1);
-    request.micVolume = JsonDouble(json, "micVolume", 1);
-    request.noiseSuppression = JsonBool(json, "noiseSuppression", false);
-    request.separateTracks = JsonBool(json, "separateTracks", true);
-    request.showCursor = JsonBool(json, "showCursor", true);
-    request.captureMethod = JsonString(json, "captureMethod", "auto");
-    request.camera = JsonBool(json, "camera", false);
-    request.cameraId = JsonString(json, "cameraId");
-    request.cameraName = JsonString(json, "cameraName");
-    request.cameraX = JsonDouble(json, "cameraX", 0.5);
-    request.cameraY = JsonDouble(json, "cameraY", 0.5);
-    request.cameraW = JsonDouble(json, "cameraW", 0.24);
-    request.cameraH = JsonDouble(json, "cameraH", 0.24);
-    request.textMark = JsonString(json, "textMark");
-    request.textOpacity = JsonDouble(json, "textOpacity", 1);
-    request.imagePath = JsonString(json, "imagePath");
-    request.imageOpacity = JsonDouble(json, "imageOpacity", 0.9);
-    request.timestamp = JsonBool(json, "timestamp", false);
-    request.markX = JsonDouble(json, "markX", 0.02);
-    request.markY = JsonDouble(json, "markY", 0.02);
-    request.markW = JsonDouble(json, "markW", 0.2);
-    request.markH = JsonDouble(json, "markH", 0.08);
-    return request;
 }

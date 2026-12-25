@@ -16,30 +16,54 @@ namespace Luma.App;
 
 public sealed partial class MainWindow
 {
+    private readonly LibraryService _libraryService = new();
+    private readonly HashSet<string> _libraryChanges = new(StringComparer.OrdinalIgnoreCase);
+    private CancellationTokenSource? _libraryRefresh;
+    private IReadOnlyList<LibraryItem> _libraryItems = [];
+    private string? _loadedFolder;
+    private bool _scanning;
+    private bool _closed;
+    private string? _recoveryNoticeFolder;
+
     private bool WatchSaveFolder()
     {
         if (_watcher is not null && string.Equals(_watcher.Path, Settings.SaveFolder, StringComparison.OrdinalIgnoreCase))
-        {
             return false;
-        }
 
         _watcher?.Dispose();
         _watcher = null;
         try
         {
             Directory.CreateDirectory(Settings.SaveFolder);
-            var watcher = new FileSystemWatcher(Settings.SaveFolder) { NotifyFilter = NotifyFilters.FileName | NotifyFilters.Size };
-            watcher.Created += (_, _) => DispatcherQueue.TryEnqueue(RequestLibraryRefresh);
-            watcher.Deleted += (_, _) => DispatcherQueue.TryEnqueue(RequestLibraryRefresh);
-            watcher.Renamed += (_, _) => DispatcherQueue.TryEnqueue(RequestLibraryRefresh);
-            watcher.EnableRaisingEvents = true;
+            var watcher = new FileSystemWatcher(Settings.SaveFolder)
+            {
+                NotifyFilter = NotifyFilters.FileName | NotifyFilters.Size | NotifyFilters.LastWrite
+            };
+            watcher.Created += (_, e) => QueueChange(e.FullPath);
+            watcher.Changed += (_, e) => QueueChange(e.FullPath, contentChanged: true);
+            watcher.Deleted += (_, e) => QueueChange(e.FullPath);
+            watcher.Renamed += (_, e) => { QueueChange(e.OldFullPath); QueueChange(e.FullPath); };
+            watcher.Error += (_, _) => DispatcherQueue.TryEnqueue(RefreshLibrary);
             _watcher = watcher;
-        }
-        catch
-        {
-            // library still refreshes after stop
-        }
+            watcher.EnableRaisingEvents = true;
 
+            void QueueChange(string path, bool contentChanged = false)
+            {
+                if (!LibraryCatalog.IsMedia(path)) return;
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (_closed || watcher != _watcher) return;
+                    if (contentChanged && IsRecordingSource(path)) return;
+                    _libraryChanges.Add(path);
+                    RequestLibraryRefresh();
+                });
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            _watcher?.Dispose();
+            _watcher = null;
+        }
         return true;
     }
 
@@ -50,128 +74,100 @@ public sealed partial class MainWindow
             _libraryRefreshTimer = DispatcherQueue.CreateTimer();
             _libraryRefreshTimer.Interval = TimeSpan.FromMilliseconds(300);
             _libraryRefreshTimer.IsRepeating = false;
-            _libraryRefreshTimer.Tick += (_, _) => RefreshLibrary();
+            _libraryRefreshTimer.Tick += (_, _) => RefreshLibraryAsync(incremental: true);
         }
-
         _libraryRefreshTimer.Stop();
         _libraryRefreshTimer.Start();
     }
 
-    private void RefreshLibrary()
+    private void RefreshLibrary() => RefreshLibraryAsync(incremental: false);
+
+    private async void RefreshLibraryAsync(bool incremental)
     {
+        if (_closed) return;
         _libraryRefreshTimer?.Stop();
-        List<LibraryItem> items;
+        _libraryRefresh?.Cancel();
+        using var refresh = new CancellationTokenSource();
+        _libraryRefresh = refresh;
+        var token = refresh.Token;
+        var folder = Settings.SaveFolder;
+        var changes = incremental && !_scanning && folder == _loadedFolder && _libraryChanges.Count < 128
+            ? new HashSet<string>(_libraryChanges, StringComparer.OrdinalIgnoreCase) : null;
+        _libraryChanges.Clear();
+        _scanning = true;
         try
         {
-            items = _library.List(Settings.SaveFolder).ToList();
+            var items = await _libraryService.LoadAsync(folder, _libraryItems, changes, token);
+            if (token.IsCancellationRequested || folder != Settings.SaveFolder) return;
+            _scanning = false;
+            var switched = !string.Equals(_loadedFolder, folder, StringComparison.OrdinalIgnoreCase);
+            _loadedFolder = folder;
+            _libraryItems = items;
+            RefreshOrganizationFilters(switched);
+            RefreshLibraryStorage(switched);
+            ApplyLibraryView(resetScroll: switched);
+            if (_recoveryNoticeFolder != folder && !HomeInfoBar.IsOpen && _session.Phase == SessionPhase.Idle
+                && items.FirstOrDefault(item => item.NeedsReview) is { } recovery)
+            {
+                _recoveryNoticeFolder = folder;
+                ShowBanner($"{Path.GetFileName(recovery.Path)} · {UiCopy.T("rec.recovery")}", InfoBarSeverity.Warning);
+            }
         }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception ex)
         {
-            ShowBanner(ex.Message, InfoBarSeverity.Error);
-            return;
+            if (!token.IsCancellationRequested) ShowBanner(ex.Message, InfoBarSeverity.Error);
         }
-
-        var unknown = new List<LibraryItem>();
-        foreach (var item in items)
+        finally
         {
-            if (item.Missing)
+            if (_libraryRefresh == refresh)
             {
-                item.StatusText = UiCopy.T("lib.deleted");
-                continue;
-            }
-
-            if (_durations.TryGetValue(item.Path, out var duration))
-            {
-                item.Duration = duration;
-                continue;
-            }
-
-            if (item.Duration > TimeSpan.Zero)
-            {
-                _durations[item.Path] = item.Duration;
-                continue;
-            }
-
-            unknown.Add(item);
-        }
-
-        var scroller = FindScrollViewer(LibraryList);
-        var offset = scroller?.VerticalOffset ?? 0;
-        LibraryEmpty.Visibility = items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        LibraryListHost.Visibility = items.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
-        LibraryList.ItemsSource = items;
-        if (scroller is not null && offset > 0)
-        {
-            DispatcherQueue.TryEnqueue(() => scroller.ChangeView(null, offset, null, disableAnimation: true));
-        }
-
-        ProbeDurations(unknown, ++_libraryGeneration);
-        if (!string.IsNullOrWhiteSpace(_lastFile))
-        {
-            var match = items.FirstOrDefault(item => string.Equals(item.Path, _lastFile, StringComparison.OrdinalIgnoreCase));
-            if (match is not null)
-            {
-                LibraryList.SelectedItem = match;
+                _scanning = false;
+                _libraryRefresh = null;
             }
         }
-
-        UpdateLibraryCommands();
-        DispatcherQueue.TryEnqueue(ApplyLibrarySelectionChrome);
     }
 
-    private void ProbeDurations(List<LibraryItem> items, int generation)
+    private bool _localizingFilters;
+
+    private void LocalizeLibraryFilters()
     {
-        if (items.Count == 0)
-        {
-            return;
-        }
+        _localizingFilters = true;
+        var date = LibraryDates.SelectedIndex;
+        var sort = LibrarySortBox.SelectedIndex;
+        LibrarySearch.PlaceholderText = UiCopy.T("lib.search");
+        LibraryDates.ItemsSource = new[] { "lib.anyDate", "lib.today", "lib.week", "lib.month" }.Select(UiCopy.T).ToArray();
+        LibrarySortBox.ItemsSource = new[] { "lib.newest", "lib.col.name", "lib.largest" }.Select(UiCopy.T).ToArray();
+        LibraryDates.SelectedIndex = Math.Max(0, date);
+        LibrarySortBox.SelectedIndex = Math.Max(0, sort);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(LibrarySearch, LibrarySearch.PlaceholderText);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(LibraryDates, UiCopy.T("lib.col.date"));
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(LibrarySortBox, UiCopy.T("lib.sort"));
+        NoMatchesText.Text = UiCopy.T("lib.none");
+        ClearFilters.Content = UiCopy.T("lib.reset");
+        FileDetailsItem.Text = PreviewDetailsButton.Label = UiCopy.T("lib.details");
+        LocalizeOrganization();
+        UpdateStorageButtons();
+        BatchBarButton.Label = UiCopy.T("library.batch");
+        BatchCompressItem.Text = UiCopy.T("batch.compress");
+        BatchExportItem.Text = UiCopy.T("batch.export");
+        BatchRenameItem.Text = UiCopy.T("batch.rename");
+        JobsLabel.Text = UiCopy.T("job.short");
+        OpenJobsButton.Content = UiCopy.T("job.center");
+        ToolTipService.SetToolTip(JobsButton, UiCopy.T("job.center"));
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(JobsButton, UiCopy.T("job.center"));
+        _localizingFilters = false;
+    }
 
-        _ = Task.Run(() =>
-        {
-            foreach (var item in items)
-            {
-                if (generation != Volatile.Read(ref _libraryGeneration))
-                {
-                    return;
-                }
+    private void LibraryFilter_Changed(object sender, SelectionChangedEventArgs e) => ApplyLibraryView(resetScroll: true);
 
-                FileInfo info;
-                try
-                {
-                    info = new FileInfo(item.Path);
-                }
-                catch
-                {
-                    continue;
-                }
-
-                if (!info.Exists)
-                {
-                    DispatcherQueue.TryEnqueue(() => item.StatusText = UiCopy.T("lib.deleted"));
-                    continue;
-                }
-
-                var key = $"{item.Path}|{info.Length}|{info.LastWriteTimeUtc.Ticks}";
-                if (_unprobeable.ContainsKey(key))
-                {
-                    continue;
-                }
-
-                var duration = MediaProbe.TryDuration(item.Path);
-                if (duration <= TimeSpan.Zero)
-                {
-                    _unprobeable.TryAdd(key, 0);
-                    continue;
-                }
-
-                LibraryFileInfo.Remember(item.Path, duration);
-                DispatcherQueue.TryEnqueue(() =>
-                {
-                    _durations[item.Path] = duration;
-                    item.Duration = duration;
-                });
-            }
-        });
+    private void ClearFilters_Click(object sender, RoutedEventArgs e)
+    {
+        LibraryDuplicates.IsChecked = false;
+        ResetOrganizationFilters();
+        LibrarySearch.Text = "";
+        LibraryDates.SelectedIndex = 0;
+        ApplyLibraryView(resetScroll: true);
     }
 
     private static ScrollViewer? FindScrollViewer(DependencyObject root)
@@ -194,19 +190,12 @@ public sealed partial class MainWindow
         return null;
     }
 
-    private void RememberDuration(string path, TimeSpan duration)
-    {
-        if (duration <= TimeSpan.Zero || string.IsNullOrWhiteSpace(path))
-        {
-            return;
-        }
-
-        _durations[path] = duration;
-        LibraryFileInfo.Remember(path, duration);
-    }
-
     private void LibraryList_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
+        if (_rebindingPage) return;
+        foreach (var item in e.RemovedItems.OfType<LibraryItem>()) _librarySelection.Remove(item.Path);
+        foreach (var item in e.AddedItems.OfType<LibraryItem>())
+            _librarySelection[item.Path] = (item, item.Missing ? null : MediaFingerprint.TryCapture(item.Path));
         UpdateLibraryCommands();
         ApplyLibrarySelectionChrome();
     }
@@ -232,12 +221,11 @@ public sealed partial class MainWindow
 
     private void ApplyLibrarySelectionChrome()
     {
-        foreach (var item in LibraryList.Items)
+        if (LibraryList.ItemsPanelRoot is not ItemsStackPanel panel) return;
+        for (int i = Math.Max(0, panel.FirstVisibleIndex); i <= panel.LastVisibleIndex && i < LibraryList.Items.Count; i++)
         {
-            if (LibraryList.ContainerFromItem(item) is ListViewItem row)
-            {
-                ApplyLibraryRowChrome(row, LibraryList.SelectedItems.Contains(item));
-            }
+            if (LibraryList.ContainerFromIndex(i) is ListViewItem row)
+                ApplyLibraryRowChrome(row, row.IsSelected);
         }
     }
 
@@ -262,19 +250,42 @@ public sealed partial class MainWindow
 
     private void UpdateLibraryCommands()
     {
-        var selected = LibraryList.SelectedItems.OfType<LibraryItem>().ToArray();
+        var selected = _librarySelection.Values.Select(entry => entry.Item).ToArray();
         var count = selected.Length;
-        var usable = count == 1 && !selected[0].Missing;
+        OrganizeBarButton.IsEnabled = count > 0 && selected.All(item => !item.Missing);
+        BatchBarButton.IsEnabled = selected.Any(item => !item.Missing);
+        LibraryClearSelection.Visibility = count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        LibraryClearSelection.Content = UiCopy.Tf("lib.clearSelected", count);
+        var usable = count == 1 && !selected[0].Missing && SelectedItem() == selected[0];
         PreviewBarButton.IsEnabled = usable;
         RenameBarButton.IsEnabled = usable;
         DeleteBarButton.IsEnabled = count > 0;
         RepairBarButton.IsEnabled = usable;
+        RetryMovItem.Text = UiCopy.T("lib.remux");
+        RetryMovItem.Visibility = usable && RecordingFinalizer.CanRetryMov(selected[0].Path)
+            ? Visibility.Visible : Visibility.Collapsed;
+        FileDetailsItem.IsEnabled = usable;
         MergeMenuItem.IsEnabled = count > 1 && selected.All(item => !item.Missing);
         SubtitleBarButton.IsEnabled = usable;
         MusicBarButton.IsEnabled = usable;
     }
 
+    private string? _previewPath;
+    private MediaFingerprint? _previewVersion;
     private LibraryItem? SelectedItem() => LibraryList.SelectedItem as LibraryItem;
+
+    private void CopyPath_Click(object sender, RoutedEventArgs e)
+    {
+        if (_previewPath is null) return;
+        try
+        {
+            var data = new Windows.ApplicationModel.DataTransfer.DataPackage();
+            data.SetText(_previewPath);
+            Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(data);
+            ShowBanner(UiCopy.T("shot.copied"), InfoBarSeverity.Success);
+        }
+        catch (Exception ex) { ShowBanner(ex.Message, InfoBarSeverity.Error); }
+    }
 
     private void Preview_Click(object sender, RoutedEventArgs e) => _ = OpenSelectedAsync();
 
@@ -329,8 +340,10 @@ public sealed partial class MainWindow
             return;
         }
 
+        var previewVersion = MediaFingerprint.TryCapture(path);
         ShowBusyMask();
         _page = "library";
+        Grid.SetRow(BannerHost, 2);
         RecordPage.Visibility = Visibility.Collapsed;
         SettingsPage.Visibility = Visibility.Collapsed;
         LibraryPage.Visibility = Visibility.Visible;
@@ -385,6 +398,8 @@ public sealed partial class MainWindow
                 return;
             }
 
+            _previewPath = path;
+            _previewVersion = previewVersion;
             LibraryViewer.Visibility = Visibility.Visible;
             HideBusyMask();
             player.Play();
@@ -406,6 +421,8 @@ public sealed partial class MainWindow
 
     private void ClosePreview()
     {
+        _previewPath = null;
+        _previewVersion = null;
         if (_previewFullScreen)
         {
             _previewFullScreen = false;
@@ -434,7 +451,7 @@ public sealed partial class MainWindow
         if (_page == "library")
         {
             TitleText.Text = UiCopy.T("page.library");
-            ApplyWindowSize(760, 720);
+            ApplyWindowSize(880, 720);
         }
     }
 
@@ -484,6 +501,11 @@ public sealed partial class MainWindow
     private async void Rename_Click(object sender, RoutedEventArgs e)
     {
         if (SelectedItem() is not { } item || item.Missing || !File.Exists(item.Path)) return;
+        if (!_librarySelection.TryGetValue(item.Path, out var selected) || selected.Version is not { } version)
+        {
+            ShowBanner(Luma.Core.Localization.CoreText.F("job.changed", item.Name), InfoBarSeverity.Warning);
+            return;
+        }
         var box = new TextBox { Text = item.Name };
         var dialog = new ContentDialog
         {
@@ -505,19 +527,32 @@ public sealed partial class MainWindow
         }
 
         if (renameChoice != ContentDialogResult.Primary || string.IsNullOrWhiteSpace(box.Text)) return;
-        _library.Rename(item.Path, box.Text.Trim());
+        try
+        {
+            var name = box.Text.Trim();
+            if (FileBusy(item.Path) || FileBusy(Path.Combine(Path.GetDirectoryName(item.Path)!, name + Path.GetExtension(item.Path)))) return;
+            version.Verify(item.Path);
+            _library.Rename(item.Path, name);
+        }
+        catch (Exception ex) { ShowBanner(ex.Message, InfoBarSeverity.Error); }
         RefreshLibrary();
     }
 
     private async void Delete_Click(object sender, RoutedEventArgs e)
     {
-        var items = LibraryList.SelectedItems.OfType<LibraryItem>().ToArray();
+        var selected = _librarySelection.Values.ToArray();
+        var items = selected.Select(entry => entry.Item).ToArray();
         if (items.Length == 0) return;
+        var existing = items.Count(item => !item.Missing);
+        var confirmation = new List<string>();
+        if (existing > 0)
+            confirmation.Add(items.Length == 1 ? UiCopy.Tf("lib.recycle.one", items[0].Name) : UiCopy.Tf("lib.recycle.many", existing));
+        if (existing < items.Length) confirmation.Add(UiCopy.Tf("lib.recycle.missing", items.Length - existing));
         var dialog = new ContentDialog
         {
             Title = UiCopy.T("lib.delete.title"),
-            Content = UiCopy.Tf(items.Length == 1 ? "lib.delete.one" : "lib.delete.many", items.Length == 1 ? items[0].Name : items.Length),
-            PrimaryButtonText = UiCopy.T("lib.delete"),
+            Content = string.Join(Environment.NewLine, confirmation),
+            PrimaryButtonText = UiCopy.T(existing > 0 ? "lib.recycle" : "lib.remove"),
             CloseButtonText = UiCopy.T("common.cancel"),
             XamlRoot = Content.XamlRoot
         };
@@ -533,12 +568,33 @@ public sealed partial class MainWindow
         }
 
         if (deleteChoice != ContentDialogResult.Primary) return;
-        foreach (var item in items) _library.Delete(item.Path);
+        foreach (var (item, version) in selected)
+        {
+            if (FileBusy(item.Path)) break;
+            try { await Task.Run(() => _library.Delete(item, version)); }
+            catch (Exception)
+            {
+                ShowBanner(UiCopy.Tf("lib.recycle.fail", item.Name), InfoBarSeverity.Error);
+                break;
+            }
+        }
         RefreshLibrary();
+    }
+
+    private bool FileBusy(string path)
+    {
+        if (!App.LanServer.Jobs.IsBusy(path) && !IsRecordingSource(path)) return false;
+        ShowBanner(UiCopy.T("job.busy"), InfoBarSeverity.Warning);
+        return true;
     }
 
     private async void OpenFolder_Click(object sender, RoutedEventArgs e)
     {
+        if (_previewPath is not null)
+        {
+            ProcessStart(_previewPath);
+            return;
+        }
         Directory.CreateDirectory(Settings.SaveFolder);
         if (SelectedItem() is { } item)
         {
@@ -565,15 +621,30 @@ public sealed partial class MainWindow
         await Task.CompletedTask;
     }
 
+    private async void RetryMov_Click(object sender, RoutedEventArgs e)
+    {
+        if (SelectedItem() is not { Missing: false } item || !RecordingFinalizer.CanRetryMov(item.Path)) return;
+        await RunJob(UiCopy.T("lib.remux"), new("remux", [item.Path]));
+    }
+
     private async void Repair_Click(object sender, RoutedEventArgs e)
     {
         if (SelectedItem() is not { } item || item.Missing || !File.Exists(item.Path)) return;
-        await RunJob(UiCopy.T("lib.repairing"), () => _editor.RepairAsync(item.Path), item.Path);
+        await RunJob(UiCopy.T("lib.repairing"), new("repair", [item.Path]));
     }
 
     private async void Compress_Click(object sender, RoutedEventArgs e)
     {
-        if (SelectedItem() is not { } item || item.Missing || !File.Exists(item.Path)) return;
+        var path = _previewPath ?? SelectedItem()?.Path;
+        if (path is null || !File.Exists(path)) return;
+        MediaFingerprint source;
+        try
+        {
+            source = _previewPath is null ? MediaFingerprint.Capture(path) :
+                _previewVersion ?? throw new IOException(Luma.Core.Localization.CoreText.F("job.changed", Path.GetFileName(path)));
+            source.Verify(path);
+        }
+        catch (Exception ex) { ShowBanner(ex.Message, InfoBarSeverity.Error); return; }
         var dialog = new ContentDialog
         {
             Title = UiCopy.T("lib.compress"),
@@ -585,54 +656,24 @@ public sealed partial class MainWindow
         };
         var choice = await dialog.ShowAsync();
         if (choice == ContentDialogResult.None) return;
-        await RunJob(UiCopy.T("lib.compressing"), () => _editor.CompressAsync(item.Path, choice == ContentDialogResult.Secondary), item.Path);
+        await RunJob(UiCopy.T("lib.compressing"), new("compress", [path],
+            Replace: choice == ContentDialogResult.Secondary, ExpectedSource: source));
     }
 
     private async void Trim_Click(object sender, RoutedEventArgs e)
     {
-        if (SelectedItem() is not { } item || item.Missing || !File.Exists(item.Path)) return;
-        var start = new NumberBox { Header = UiCopy.T("lib.trim.start"), Value = 0, Minimum = 0 };
-        var end = new NumberBox { Header = UiCopy.T("lib.trim.end"), Value = 10, Minimum = 0 };
-        var panel = new StackPanel { Spacing = 8 };
-        panel.Children.Add(start);
-        panel.Children.Add(end);
-        var dialog = new ContentDialog
-        {
-            Title = UiCopy.T("lib.trim"),
-            Content = panel,
-            PrimaryButtonText = UiCopy.T("common.ok"),
-            CloseButtonText = UiCopy.T("common.cancel"),
-            XamlRoot = Content.XamlRoot
-        };
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
-        if (double.IsNaN(start.Value) || double.IsNaN(end.Value) || end.Value <= start.Value)
-        {
-            ShowBanner(UiCopy.T("lib.trim.invalid"), InfoBarSeverity.Warning);
-            return;
-        }
-
-        try
-        {
-            await RunJob(UiCopy.T("lib.trimming"), () => _editor.TrimAsync(item.Path, TimeSpan.FromSeconds(start.Value), TimeSpan.FromSeconds(end.Value)), item.Path);
-        }
-        catch (Exception ex)
-        {
-            ShowBanner(ex.Message, InfoBarSeverity.Error);
-        }
+        var path = _previewPath ?? SelectedItem()?.Path;
+        if (path is null || !File.Exists(path)) return;
+        try { await ShowTrimTimelineAsync(path); }
+        catch (Exception ex) { ShowBanner(ex.Message, InfoBarSeverity.Error); }
     }
 
     private async void Merge_Click(object sender, RoutedEventArgs e)
     {
-        var picked = LibraryList.SelectedItems.OfType<LibraryItem>().OrderBy(item => item.Created).ToArray();
+        var picked = _librarySelection.Values.Select(entry => entry.Item).OrderBy(item => item.Created).ToArray();
         if (picked.Length < 2 || picked.Any(item => item.Missing || !File.Exists(item.Path))) return;
         var items = picked.Select(item => item.Path).ToArray();
-        if (items.Any(path => _session.Phase is SessionPhase.Recording or SessionPhase.Paused && string.Equals(path, _lastFile, StringComparison.OrdinalIgnoreCase)))
-        {
-            ShowBanner(UiCopy.T("lib.post.busy"), InfoBarSeverity.Warning);
-            return;
-        }
-
-        await RunJob(UiCopy.T("lib.merging"), () => _editor.MergeAsync(items));
+        await RunJob(UiCopy.T("lib.merging"), new("merge", items));
     }
 
     private async void Subtitle_Click(object sender, RoutedEventArgs e)
@@ -672,7 +713,7 @@ public sealed partial class MainWindow
                 return;
             }
 
-            await RunJob(UiCopy.T("lib.subbing"), () => _editor.BurnSubtitlesAsync(item.Path, file), item.Path);
+            await RunJob(UiCopy.T("lib.subbing"), new("subtitle", [item.Path, file]));
             return;
         }
 
@@ -683,7 +724,7 @@ public sealed partial class MainWindow
             return;
         }
 
-        await RunJob(UiCopy.T("lib.subbing"), () => _editor.BurnCaptionTextAsync(item.Path, text), item.Path);
+        await RunJob(UiCopy.T("lib.subbing"), new("subtitle", [item.Path], Caption: text));
     }
 
     private async void Music_Click(object sender, RoutedEventArgs e)
@@ -701,25 +742,95 @@ public sealed partial class MainWindow
             XamlRoot = Content.XamlRoot
         };
         if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
-        await RunJob(UiCopy.T("lib.mixing"), () => _editor.MixMusicAsync(item.Path, file, volume.Value / 100), item.Path);
+        var gain = volume.Value / 100;
+        await RunJob(UiCopy.T("lib.mixing"), new("music", [item.Path, file], Gain: gain));
     }
 
-    private async Task RunJob(string working, Func<Task<string>> work, string? sourcePath = null)
+    private void OnJobsChanged() => DispatcherQueue.TryEnqueue(() =>
     {
-        if (sourcePath is not null
-            && _session.Phase is SessionPhase.Recording or SessionPhase.Paused
-            && string.Equals(sourcePath, _lastFile, StringComparison.OrdinalIgnoreCase))
+        if (_closed) return;
+        var jobs = App.LanServer.Jobs.Active();
+        _refreshJobCenter?.Invoke();
+        JobPanel.Visibility = jobs.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
+        if (jobs.FirstOrDefault() is not { } job) return;
+        JobCancel.Tag = job.Id;
+        JobProgress.IsIndeterminate = !job.Progress.HasValue;
+        JobProgress.Value = job.Progress ?? 0;
+        var details = new List<string> { UiCopy.T("lib." + job.Kind), job.FileName };
+        if (job.Progress is double progress) details.Add(progress.ToString("P0"));
+        if (job.RemainingSeconds is double seconds) details.Add(UiCopy.Tf("job.eta", Math.Ceiling(seconds)));
+        if (jobs.Count > 1) details.Add(UiCopy.Tf("job.queued", jobs.Count - 1));
+        JobLabel.Text = string.Join("  ·  ", details);
+    });
+
+    private void JobCancel_Click(object sender, RoutedEventArgs e)
+    {
+        if (JobCancel.Tag is string id) App.LanServer.Jobs.Cancel(id);
+    }
+
+    private bool IsRecordingSource(string path) =>
+        _host.IsFinalizing(path) ||
+        _session.Phase is SessionPhase.Recording or SessionPhase.Paused or SessionPhase.Processing
+        && (string.Equals(path, _lastFile, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(path, _session.GetStatus().OutputPath, StringComparison.OrdinalIgnoreCase));
+
+    private Task<string> ExecuteMediaJobAsync(MediaJobRequest request, CancellationToken token, IProgress<double> progress)
+    {
+        var sources = request.Sources;
+        if (sources.Any(IsRecordingSource)) throw new InvalidOperationException(UiCopy.T("lib.post.busy"));
+        if (sources.Any(path => !File.Exists(path))) throw new FileNotFoundException(UiCopy.T("lib.rename.missing"));
+        var path = sources[0];
+        return request.Kind switch
+        {
+            "compress" => _editor.CompressAsync(path, request.Replace, token, progress, request.ExpectedSource),
+            "remux" => RecordingFinalizer.RetryMovAsync(path, token),
+            "repair" => _editor.RepairAsync(path, token, progress),
+            "trim" when request.Start is { } from && request.End is { } to =>
+                _editor.TrimAsync(path, from, to, token: token, progress: progress, expectedSource: request.ExpectedSource),
+            "merge" => _editor.MergeAsync(sources, token: token, progress: progress),
+            "subtitle" when sources.Length == 2 =>
+                _editor.BurnSubtitlesAsync(path, sources[1], token: token, progress: progress),
+            "subtitle" when request.Caption is { } text =>
+                _editor.BurnCaptionTextAsync(path, text, token: token, progress: progress),
+            "music" when sources.Length == 2 =>
+                _editor.MixMusicAsync(path, sources[1], request.Gain, token: token, progress: progress),
+            _ => throw new InvalidOperationException(UiCopy.T("job.error"))
+        };
+    }
+
+    private async Task RunJob(string working, MediaJobRequest request)
+    {
+        if (FfmpegLocator.Find() is null)
+        {
+            ShowBanner(UiCopy.T("lib.noffmpeg"), InfoBarSeverity.Warning);
+            return;
+        }
+        if (request.Sources.Any(IsRecordingSource))
         {
             ShowBanner(UiCopy.T("lib.post.busy"), InfoBarSeverity.Warning);
             return;
         }
 
-        ShowBanner(working);
         try
         {
-            var output = await work();
+            var ticket = App.LanServer.Jobs.Enqueue(request);
+            if (request.Replace && request.ExpectedSource == _previewVersion &&
+                string.Equals(request.Sources[0], _previewPath, StringComparison.OrdinalIgnoreCase))
+                ClosePreview();
+            ShowBanner(working);
+            var job = await ticket.Completion;
+            if (job.Status == "cancelled")
+            {
+                ShowBanner(null);
+                return;
+            }
+            if (job.Status == "error")
+            {
+                ShowBanner(job.Error, InfoBarSeverity.Error);
+                return;
+            }
             RefreshLibrary();
-            ShowBanner(string.Format(UiCopy.T("lib.post.done"), Path.GetFileName(output)), InfoBarSeverity.Success);
+            ShowBanner(string.Format(UiCopy.T("lib.post.done"), Path.GetFileName(job.Result)), InfoBarSeverity.Success);
         }
         catch (Exception ex)
         {

@@ -33,13 +33,18 @@ public sealed class CaptureTarget
     };
 }
 
-public sealed class RecordingRequest
+public sealed record RecordingRequest
 {
     public required string OutputPath { get; init; }
     public required CaptureTarget Target { get; init; }
     public required QualitySettings Quality { get; init; }
     public required bool CaptureSystemAudio { get; init; }
     public required bool CaptureMicrophone { get; init; }
+    public bool MicrophoneMuted { get; init; }
+    public RecordingRequest NextSegment(string outputPath, bool muted) =>
+        this with { OutputPath = outputPath, MicrophoneMuted = CaptureMicrophone && muted };
+    public int SegmentMinutes { get; init; }
+    public int SegmentMaxMegabytes { get; init; }
     public string? MicrophoneDeviceId { get; init; }
     public double SystemVolume { get; init; } = 1;
     public double MicrophoneVolume { get; init; } = 1;
@@ -52,13 +57,22 @@ public sealed class RecordingRequest
 public sealed class EngineStatus
 {
     public SessionPhase Phase { get; init; }
+    /// <summary>Current file written by the engine, which may differ from the requested final path.</summary>
+    public string OutputPath { get; init; } = "";
     public string EncoderName { get; init; } = "";
     public bool UsedHardware { get; init; }
     public int Width { get; init; }
     public int Height { get; init; }
     public double EffectiveFps { get; init; }
     public long SkippedFrames { get; init; }
+    public bool BlackScreen { get; init; }
+    public bool SustainedFrameDrops { get; init; }
+    public bool AudioSilent { get; init; }
     public TimeSpan EncodedDuration { get; init; }
+    public bool NativeSegments { get; init; }
+    public TimeSpan SegmentDuration { get; init; }
+    public long? SizeBytes { get; init; }
+    public TimeSpan FileDuration => NativeSegments ? SegmentDuration : EncodedDuration;
     public string? Warning { get; init; }
     public bool StopForced { get; init; }
 
@@ -72,10 +86,13 @@ public sealed class EngineStatus
     public double SystemLevel { get; init; }
 
     public double MicrophoneLevel { get; init; }
+    public bool MicrophoneAvailable { get; init; }
 }
 
 public sealed class RecordingResult
 {
+    public bool Verified { get; init; } = true;
+    public bool MovFallback { get; init; }
     public required string OutputPath { get; init; }
     public required TimeSpan Duration { get; init; }
     public required EngineStatus Status { get; init; }

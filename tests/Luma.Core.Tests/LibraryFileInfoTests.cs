@@ -134,7 +134,7 @@ public sealed class LibraryFileInfoTests
             LibraryFileInfo.Remember(media, TimeSpan.FromSeconds(9));
             File.Delete(media);
 
-            var catalog = new LibraryCatalog();
+            var catalog = new LibraryCatalog(_ => throw new InvalidOperationException("Missing entries must not touch the Recycle Bin."));
             var listed = catalog.List(folder).Single();
             Assert.True(listed.Missing);
             Assert.Equal(TimeSpan.FromSeconds(9), listed.Duration);
@@ -166,7 +166,7 @@ public sealed class LibraryFileInfoTests
             File.WriteAllBytes(media, [1, 2, 3, 4]);
             LibraryFileInfo.Remember(media, TimeSpan.FromSeconds(8));
 
-            var catalog = new LibraryCatalog();
+            var catalog = new LibraryCatalog(path => File.Move(path, Path.Combine(folder, "recycled.bin")));
             var renamed = catalog.Rename(media, "after");
             Assert.Equal(TimeSpan.FromSeconds(8), LibraryFileInfo.TryGet(renamed));
             Assert.Null(LibraryFileInfo.TryGet(media));

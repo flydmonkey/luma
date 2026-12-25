@@ -1,5 +1,4 @@
 using System.Runtime.InteropServices;
-using Luma.Core.Capture;
 using Luma.Core.Settings;
 
 namespace Luma.App.Services;
@@ -10,6 +9,7 @@ public sealed class HotkeyService : IDisposable
     private const int HwndMessage = -3;
     private readonly NativeMethods.WndProc _proc;
     private nint _hwnd;
+    private readonly HotkeyRegistry _bindings;
 
     public event Action? StartPressed;
     public event Action? PausePressed;
@@ -18,6 +18,9 @@ public sealed class HotkeyService : IDisposable
 
     public HotkeyService()
     {
+        _bindings = new HotkeyRegistry(
+            (id, key) => _hwnd != 0 && NativeMethods.RegisterHotKey(_hwnd, id, key.Modifiers, key.Key),
+            id => NativeMethods.UnregisterHotKey(_hwnd, id));
         _proc = WndProc;
         var className = "LumaHotkeyWnd" + Guid.NewGuid().ToString("N");
         var wndClass = new NativeMethods.WndClassEx
@@ -31,28 +34,16 @@ public sealed class HotkeyService : IDisposable
         _hwnd = NativeMethods.CreateWindowEx(0, className, "LumaHotkeys", 0, 0, 0, 0, 0, HwndMessage, 0, wndClass.hInstance, 0);
     }
 
-    public void Apply(HotkeySettings settings)
+    public void Apply(HotkeySettings settings, Action? commit = null, bool startup = false)
     {
-        Unregister();
-        if (!settings.Enabled || _hwnd == 0)
-        {
-            return;
-        }
-
-        var failed = new List<string>();
-        TryRegister(1, settings.Start, failed);
-        TryRegister(2, settings.Pause, failed);
-        TryRegister(3, settings.Stop, failed);
-        TryRegister(4, settings.Screenshot, failed);
+        var failed = _bindings.Apply(settings, commit, startup);
         if (failed.Count > 0)
-        {
-            throw new InvalidOperationException(string.Format(UiCopy.T("hotkey.failed"), string.Join(UiCopy.T("list.sep"), failed)));
-        }
+            throw new InvalidOperationException(UiCopy.Tf("hotkey.failed", string.Join(UiCopy.T("list.sep"), failed)));
     }
 
     public void Dispose()
     {
-        Unregister();
+        _bindings.Dispose();
         if (_hwnd != 0)
         {
             NativeMethods.DestroyWindow(_hwnd);
@@ -60,49 +51,16 @@ public sealed class HotkeyService : IDisposable
         }
     }
 
-    private void TryRegister(int id, string gesture, List<string> failed)
-    {
-        if (StillShot.IsSystemSnip(gesture))
-        {
-            failed.Add(gesture);
-            return;
-        }
-
-        Parse(gesture, out var modifiers, out var key);
-        if (key == 0)
-        {
-            return;
-        }
-
-        if (!NativeMethods.RegisterHotKey(_hwnd, id, modifiers, key))
-        {
-            failed.Add(gesture);
-        }
-    }
-
-    private void Unregister()
-    {
-        if (_hwnd == 0)
-        {
-            return;
-        }
-
-        NativeMethods.UnregisterHotKey(_hwnd, 1);
-        NativeMethods.UnregisterHotKey(_hwnd, 2);
-        NativeMethods.UnregisterHotKey(_hwnd, 3);
-        NativeMethods.UnregisterHotKey(_hwnd, 4);
-    }
-
     private nint WndProc(nint hwnd, uint msg, nint wParam, nint lParam)
     {
         if (msg == WmHotkey)
         {
-            switch (wParam.ToInt32())
+            switch (_bindings.Resolve(wParam.ToInt32()))
             {
-                case 1: StartPressed?.Invoke(); break;
-                case 2: PausePressed?.Invoke(); break;
-                case 3: StopPressed?.Invoke(); break;
-                case 4: ScreenshotPressed?.Invoke(); break;
+                case HotkeyAction.Start: StartPressed?.Invoke(); break;
+                case HotkeyAction.Pause: PausePressed?.Invoke(); break;
+                case HotkeyAction.Stop: StopPressed?.Invoke(); break;
+                case HotkeyAction.Screenshot: ScreenshotPressed?.Invoke(); break;
             }
 
             return 0;
@@ -120,32 +78,6 @@ public sealed class HotkeyService : IDisposable
         if (win) parts.Add("Win");
         if (!string.IsNullOrWhiteSpace(key)) parts.Add(key);
         return string.Join("+", parts);
-    }
-
-    private static void Parse(string gesture, out uint modifiers, out uint key)
-    {
-        modifiers = 0;
-        key = 0;
-        foreach (var raw in gesture.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-        {
-            var part = raw.ToUpperInvariant();
-            switch (part)
-            {
-                case "CTRL" or "CONTROL": modifiers |= 0x0002; break;
-                case "ALT": modifiers |= 0x0001; break;
-                case "SHIFT": modifiers |= 0x0004; break;
-                case "WIN": modifiers |= 0x0008; break;
-                default:
-                    key = part.Length == 1 ? part[0] : part switch
-                    {
-                        "F1" => 0x70, "F2" => 0x71, "F3" => 0x72, "F4" => 0x73,
-                        "F5" => 0x74, "F6" => 0x75, "F7" => 0x76, "F8" => 0x77,
-                        "F9" => 0x78, "F10" => 0x79, "F11" => 0x7A, "F12" => 0x7B,
-                        _ => part.Length > 0 ? (uint)part[0] : 0
-                    };
-                    break;
-            }
-        }
     }
 
     private static class NativeMethods

@@ -5,6 +5,8 @@
     <RootNamespace>Luma.Obs</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="Luma.Obs.Tests" />
     <ProjectReference Include="..\Luma.Core\Luma.Core.csproj" />
+    <ProjectReference Include="..\Luma.Media\Luma.Media.csproj" />
   </ItemGroup>
 </Project>
